@@ -1,0 +1,9 @@
+import { defineConfig } from "vite";
+
+// Tauri expects a fixed dev port and serves the built files from dist/.
+export default defineConfig({
+  clearScreen: false,
+  server: { port: 1420, strictPort: true, watch: { ignored: ["**/src-tauri/**"] } },
+  build: { target: "esnext", chunkSizeWarningLimit: 8000, reportCompressedSize: false },
+  worker: { format: "es" },
+});

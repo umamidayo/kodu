@@ -1,0 +1,151 @@
+// Global app state, settings and a minimal event bus.
+import { fs, join } from "./api";
+
+export interface Settings {
+  /** Theme id, e.g. "kodu-dark", "one-dark", "dracula" (see themes.ts). */
+  theme: string;
+  /** Window opacity, 0.3 (very see-through) to 1 (solid). */
+  "window.opacity": number;
+  /** Backdrop behind see-through areas: "none", "blur", "acrylic" or "mica" (Windows 11). */
+  "window.effect": "none" | "blur" | "acrylic" | "mica";
+  fontSize: number;
+  fontFamily: string;
+  wordWrap: "off" | "on";
+  minimap: boolean;
+  autoSave: boolean;
+  formatOnSave: boolean;
+  /** Terminal profile id: "powershell", "pwsh", "cmd", "gitbash" or "wsl". */
+  "terminal.defaultProfile": string;
+  "terminal.fontSize": number;
+  /** Model for the chat agent (any Vercel AI Gateway model id). */
+  "ai.chatModel": string;
+  /** Model for Plan mode ("" = same as the Agent model). */
+  "ai.planModel": string;
+  /** Model for Ask mode ("" = same as the Agent model). */
+  "ai.askModel": string;
+  /** Favorite models, shown in the chat model dropdown. */
+  "ai.models": string[];
+  "ai.autocomplete": boolean;
+  "ai.autocompleteModel": string;
+  /** Model for inline edit (Ctrl+K) and commit messages. */
+  "ai.editModel": string;
+  /** Let the agent run terminal commands without asking. */
+  "ai.autoApproveCommands": boolean;
+  "ai.maxSteps": number;
+  /** Hard ceiling the step budget may auto-extend to while the agent is productive. */
+  "ai.maxStepsCeiling": number;
+  /** Summarize old turns automatically when the chat nears the model's context limit. */
+  "ai.autoSummarize": boolean;
+  /** Fraction of the model's context window usable for prompt + history (0..1). */
+  "ai.contextReserve": number;
+  /** Model for sub-agent runs ("" = the current chat model). */
+  "ai.subagentModel": string;
+  /** Step cap for each sub-agent run. */
+  "ai.subagentMaxSteps": number;
+  /** Semantic codebase index (opt-in: embedding the workspace costs tokens). */
+  "ai.indexEnabled": boolean;
+  "ai.indexModel": string;
+}
+
+export const defaultSettings: Settings = {
+  theme: "kodu-dark",
+  "window.opacity": 1,
+  "window.effect": "none",
+  fontSize: 14,
+  fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace",
+  wordWrap: "off",
+  minimap: true,
+  autoSave: false,
+  formatOnSave: false,
+  "terminal.defaultProfile": "powershell",
+  "terminal.fontSize": 13,
+  "ai.chatModel": "openai/gpt-5-mini",
+  "ai.planModel": "",
+  "ai.askModel": "",
+  "ai.models": [
+    "openai/gpt-5-mini",
+    "moonshotai/kimi-k2",
+    "zai/glm-4.6",
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-5.5",
+    "openai/gpt-5.3-codex",
+    "google/gemini-3.5-flash",
+  ],
+  "ai.autocomplete": true,
+  "ai.autocompleteModel": "mistral/codestral",
+  "ai.editModel": "openai/gpt-5-mini",
+  "ai.autoApproveCommands": false,
+  "ai.maxSteps": 40,
+  "ai.maxStepsCeiling": 200,
+  "ai.autoSummarize": true,
+  "ai.contextReserve": 0.6,
+  "ai.subagentModel": "",
+  "ai.subagentMaxSteps": 25,
+  /** Semantic codebase index (opt-in: embedding the workspace costs tokens). */
+  "ai.indexEnabled": false,
+  "ai.indexModel": "openai/text-embedding-3-small",
+};
+
+export const state = {
+  root: null as string | null,
+  settings: { ...defaultSettings },
+  settingsPath: "",
+  /** Path copied with Ctrl+C in the explorer (pasting it into the chat attaches the file). */
+  copiedPath: null as string | null,
+};
+
+type Handler = (payload?: unknown) => void;
+const handlers = new Map<string, Set<Handler>>();
+
+export const bus = {
+  on(event: string, fn: Handler) {
+    if (!handlers.has(event)) handlers.set(event, new Set());
+    handlers.get(event)!.add(fn);
+    return () => handlers.get(event)!.delete(fn);
+  },
+  emit(event: string, payload?: unknown) {
+    handlers.get(event)?.forEach((fn) => fn(payload));
+  },
+};
+
+export async function loadSettings() {
+  const dir = await fs.configDir();
+  state.settingsPath = join(dir, "settings.json");
+  try {
+    const raw = await fs.readFile(state.settingsPath);
+    // Allow // comments in the settings file.
+    const parsed = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ""));
+    state.settings = { ...defaultSettings, ...parsed };
+  } catch {
+    state.settings = { ...defaultSettings };
+    await fs.writeFile(state.settingsPath, JSON.stringify(defaultSettings, null, 2)).catch(() => {});
+  }
+  bus.emit("settings");
+}
+
+export async function updateSetting<K extends keyof Settings>(key: K, value: Settings[K]) {
+  state.settings[key] = value;
+  await fs.writeFile(state.settingsPath, JSON.stringify(state.settings, null, 2));
+  bus.emit("settings");
+}
+
+// Small per-user persistence (recent folders, layout, chat history).
+export const store = {
+  get<T>(key: string, fallback: T): T {
+    try {
+      const v = localStorage.getItem(`kodu:${key}`);
+      return v === null ? fallback : (JSON.parse(v) as T);
+    } catch {
+      return fallback;
+    }
+  },
+  set(key: string, value: unknown) {
+    try {
+      localStorage.setItem(`kodu:${key}`, JSON.stringify(value));
+    } catch {
+      /* quota exceeded; non-critical */
+    }
+  },
+};

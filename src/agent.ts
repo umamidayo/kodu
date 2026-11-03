@@ -1,0 +1,2447 @@
+// AI chat + agent: streaming chat, workspace tools, command approval, reviewable edits, chat history.
+import { Marked } from "marked";
+import { state, bus, store } from "./state";
+import { fs, search as searchFiles, runShell, resolveInRoot, relative, basename, normalize, join } from "./api";
+import { h, icon, iconButton, clear, toast, escapeHtml, fuzzyScore, confirmBox } from "./ui";
+import { streamChat, ChatMessage, ToolCall, Usage, noteUsage, formatCost, modelInfo, loadModels, recordModelStats, setModelAccess, accessFromError, complete } from "./ai";
+import { modelFor, setModelFor, showModelPicker, shortName } from "./modelPicker";
+import { openPreview, reloadPreview, previewInfo, formatPreviewLogs } from "./preview";
+import { invoke } from "@tauri-apps/api/core";
+import { activeFile, getFileContent, setFileContent, openFile, openDiff, closeDiff, handlePathMoved, editor, monaco, openCustomTab, setCustomTabTitle } from "./editor";
+import { pickFile, pick } from "./palette";
+import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, chipIcon, chipTitle, sameCtx, initMentions, notePlainPaste, htmlToText } from "./chatInput";
+import { reveal } from "./explorer";
+import { contextBudget, summarizableLimit, summarizeMessages, tokensSaved, contextUsage } from "./summarize";
+import { getProblems, fileProblems, formatProblems, openProblems } from "./problems";
+import { contentHash, loadCheckpoints, saveCheckpoints, deleteCheckpoints, planRestore, ChatCheckpoints } from "./checkpoints";
+
+// ---------------- Checkpoints ----------------
+
+/** Per-chat checkpoint data; loaded on chat switch, saved after each run. */
+let cps: ChatCheckpoints = {};
+let cpsLoadedFor = "";
+let cpsGen = 0; // bumped on every change so the render cache knows to redraw
+
+async function ensureCheckpoints() {
+  if (cpsLoadedFor !== chat.id) {
+    cps = await loadCheckpoints(chat.id);
+    cpsLoadedFor = chat.id;
+  }
+  return cps;
+}
+
+function persistCheckpoints() {
+  cpsGen++;
+  void saveCheckpoints(chat.id, cps);
+}
+
+/** The checkpoint turn a run belongs to: the newest *real* user message (nudges are internal). */
+function currentTurnMsg(): UIMsg | undefined {
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    const m = chat.messages[i];
+    if (m.role === "user" && !m.nudge) return m;
+  }
+}
+type UIMsg = ChatMessage & {
+  id?: string; // stable id, used to key checkpoints
+  /** Internal "keep going" nudge; rendered as a small muted line, not a user bubble. */
+  nudge?: boolean;
+  /** Which auto-continue round produced this nudge (for the UI badge). */
+  continueRound?: number;
+  /** The model ended its turn mid-work; the continue-prompt is injected at request time, never stored as a message. */
+  stall?: "todo" | "midwork";
+  display?: string; // what the user typed (content also carries attached context)
+  ctx?: Ctx[];
+  images?: string[]; // data URLs sent alongside the text (vision models)
+  reasoning?: string;
+  thinkMs?: number; // how long the model spent reasoning before answering or calling tools
+  cost?: number;
+  error?: string;
+  /** Sub-agent transcripts keyed by spawn_agent call id (never sent to the API). */
+  subs?: Record<string, UIMsg[]>;
+};
+
+interface Chat {
+  id: string;
+  title: string;
+  created: number;
+  messages: UIMsg[];
+  cost: number;
+  /** Summary replacing old turns in API requests (the UI keeps the full history). */
+  summary?: string;
+  /** Messages waiting to run after the current turn (Cursor-style queue). */
+  queue?: Queued[];
+}
+
+interface Queued {
+  id: string;
+  text: string;
+  ctx: Ctx[];
+  /** Path that was the active file when queued (rendered as a <current_file> reference). */
+  currentRef?: string;
+}
+
+interface Change {
+  path: string;
+  original: string | null; // null = file was created by the agent
+}
+
+let chats: Chat[] = [];
+let chat: Chat = newChatObj();
+type Mode = "agent" | "plan" | "ask";
+let mode: Mode = store.get<Mode>("chat:mode", "agent");
+
+let running: AbortController | null = null;
+let pendingApproval: { id: string; resolve: (ok: boolean | { ok: boolean; always?: boolean }) => void } | null = null;
+const changes = new Map<string, Change>();
+const expanded = new Set<string>();
+let chips: Ctx[] = [];
+let includeCurrent = true;
+/** Index of the queue entry being edited, or -1. While editing, the queue is paused. */
+let editingQueued = -1;
+
+let composerEl: HTMLElement;
+let rootEl: HTMLElement, titleEl: HTMLElement, messagesEl: HTMLElement, changesEl: HTMLElement, chipsEl: HTMLElement, compactEl: HTMLElement;
+let queueEl: HTMLElement;
+let chatTabsEl: HTMLElement;
+let inputEl: HTMLTextAreaElement, sendBtn: HTMLButtonElement, modelSel: HTMLSelectElement, modeSel: HTMLSelectElement, costEl: HTMLElement;
+let ctxMeterEl: HTMLElement;
+
+const k = (p: string) => normalize(p).toLowerCase();
+
+function newChatObj(): Chat {
+  return { id: crypto.randomUUID(), title: "", created: Date.now(), messages: [], cost: 0 };
+}
+
+/** Loads a chat's persisted summary into the in-memory cache. */
+function hydrateSummary(c: Chat) {
+  if (c.summary) summaryCache.set(c.id, c.summary);
+}
+
+// ---------------- Tools ----------------
+
+const str = (description: string) => ({ type: "string" as const, description });
+function tool(name: string, description: string, properties: Record<string, unknown>, required: string[]) {
+  return { type: "function" as const, function: { name, description, parameters: { type: "object" as const, properties, required } } };
+}
+
+const TOOLS = [
+  tool("list_dir", "List the files and folders in a directory (non-recursive). Use \".\" for the workspace root.", { path: str("Directory path relative to the workspace root") }, ["path"]),
+  tool("read_file", "Read a text file. Output lines are prefixed with their line numbers. For large files pass start_line/end_line (1-based, inclusive).",
+    { path: str("File path relative to the workspace root"), start_line: { type: "integer" }, end_line: { type: "integer" } }, ["path"]),
+  tool("search_files", "Search file contents across the workspace (respects .gitignore). Returns matching lines as path:line: text.",
+    { query: str("Text or regex to search for"), regex: { type: "boolean", description: "Treat query as a regular expression" }, path: str("Optional sub-folder to limit the search to") }, ["query"]),
+  tool("find_files", "Find files by fuzzy-matching their path or name. Returns up to 50 relative paths.", { pattern: str("Part of a file name or path") }, ["pattern"]),
+  tool("get_problems", "Get diagnostics (type errors, warnings) for one file or the whole workspace. Run it after editing files and fix errors before finishing. Only meaningful for TypeScript, JavaScript, JSON, CSS and HTML.",
+    { path: str("File path relative to the workspace root; omit for all open files"), severity: { type: "string", enum: ["error", "warning", "all"] } }, []),
+  tool("codebase_search", "Semantic search over an embedded index of the workspace. Best for conceptual questions (\"where do we handle retries?\"). For exact strings use search_files. Fails if the index hasn't been built.",
+    { query: str("What to look for, in natural language"), k: { type: "integer", description: "Max results (default 8)" }, path: str("Optional sub-folder to limit results to") }, ["query"]),
+  tool("web_search", "Search the web (DuckDuckGo). Returns titles, URLs and snippets. Use for current documentation, library versions, error messages, API changes — anything outside the workspace. Read a promising result with web_fetch before citing it.",
+    { query: str("Search query"), max_results: { type: "integer", description: "Default 8, max 15" } }, ["query"]),
+  tool("web_fetch", "Fetch a web page by URL and return its readable text (no scripts or styles). Use after web_search, or when the user pastes a link. Prefer reusing snippets when they already answer the question.",
+    { url: str("Absolute http(s) URL") }, ["url"]),
+  tool("edit_file", "Replace an exact string in an existing file. old_string must match the file exactly (including indentation) and be unique in the file unless replace_all is true. Always read the file before editing it.",
+    { path: str("File path relative to the workspace root"), old_string: str("Exact text to replace"), new_string: str("Replacement text"), replace_all: { type: "boolean" } }, ["path", "old_string", "new_string"]),
+  tool("write_file", "Create a new file, or overwrite an existing file completely. Prefer edit_file for changes to existing files.",
+    { path: str("File path relative to the workspace root"), content: str("The full file content") }, ["path", "content"]),
+  tool("delete_file", "Delete a file.", { path: str("File path relative to the workspace root") }, ["path"]),
+  tool("run_command", "Run a PowerShell command in the workspace root and return its exit code and output. Use it for builds, tests, linters, git and package managers. Do not start long-running servers, watchers or interactive programs.",
+    { command: str("The PowerShell command line"), timeout_seconds: { type: "integer", description: "Default 120" } }, ["command"]),
+  tool("open_preview", "Open a web page in Kodu's preview pane and return its console output. Use for HTML files in the workspace or local dev server URLs (e.g. http://localhost:5173).",
+    { target: str("Workspace-relative path to an .html file or folder, or an http:// URL") }, ["target"]),
+  tool("preview_console", "Read the preview pane's browser console (logs, warnings, errors, failed loads) and current URL. Set reload to true to reload the page first, e.g. to verify a fix.",
+    { reload: { type: "boolean" }, errors_only: { type: "boolean" } }, []),
+  tool("todo_write", "Create or update your task checklist for multi-step work, shown live to the user. Always send the complete list. Keep exactly one item in_progress while working.",
+    { todos: { type: "array", items: { type: "object", properties: { content: str("Short task description"), status: { type: "string", enum: ["pending", "in_progress", "completed"] } }, required: ["content", "status"] } } }, ["todos"]),
+  tool("spawn_agent", "Delegate work to a sub-agent with a fresh context. 'explore' (read-only research) or 'general' (may edit files, cannot run commands). Use for parallel research or self-contained subtasks; do the work yourself for small tasks. Report what you asked each agent and what came back.",
+    { description: str("Short description shown to the user, e.g. 'Find all API routes'"), task: str("Complete, self-contained instructions for the sub-agent; it cannot see this conversation"), kind: { type: "string", enum: ["explore", "general"] } }, ["description", "task", "kind"]),
+  tool("propose_plan", "Present an implementation plan to the user for review. The user can then build it, edit it, or ask for changes. Always send the complete plan, including when revising.",
+    { title: str("Short plan title, e.g. \"Add dark mode toggle\""), plan: str("The plan in markdown: overview, files to change, a checklist of concrete steps as '- [ ] ' items, and risks/open questions") }, ["title", "plan"]),
+];
+// Read-only tools (the preview tools don't change files, so every mode gets them).
+const READ_ONLY = new Set(["list_dir", "read_file", "search_files", "find_files", "open_preview", "preview_console", "get_problems", "codebase_search", "web_search", "web_fetch"]);
+
+/** Tools the model may use in each mode. */
+function toolNames(m: Mode): Set<string> {
+  if (m === "ask") return READ_ONLY;
+  if (m === "plan") return new Set([...READ_ONLY, "propose_plan"]);
+  return new Set(TOOLS.map((t) => t.function.name).filter((n) => n !== "propose_plan"));
+}
+const MAX_RESULT = 40_000;
+
+function cap(s: string, max = MAX_RESULT) {
+  if (s.length <= max) return s;
+  const half = Math.floor(max / 2);
+  return `${s.slice(0, half)}\n\n… [${s.length - max} characters truncated] …\n\n${s.slice(-half)}`;
+}
+
+function inRoot(rel: string | undefined): string {
+  const p = resolveInRoot(state.root!, rel || ".");
+  if (!p) throw new Error(`Path "${rel}" is outside the workspace`);
+  return p;
+}
+
+function track(path: string, original: string | null) {
+  if (!changes.has(k(path))) changes.set(k(path), { path, original });
+  // Checkpoint: first touch of this file in the current turn records the original.
+  const turn = currentTurnMsg();
+  if (turn) {
+    turn.id ??= crypto.randomUUID();
+    cps[turn.id] ??= [];
+    const list = cps[turn.id];
+    if (!list.some((f) => f.path.toLowerCase() === path.toLowerCase())) {
+      list.push({ path, original, writtenHash: 0 });
+      persistCheckpoints();
+    }
+  }
+  renderChanges();
+}
+
+function withEol(text: string, sample: string) {
+  return sample.includes("\r\n") ? text.replace(/\r?\n/g, "\r\n") : text;
+}
+
+/** After an edit, surface new diagnostics right in the tool result (max 10). */
+async function checkProblemsSuffix(path: string) {
+  const before = openProblems().filter((p) => p.path === relative(state.root!, path));
+  const list = await fileProblems(path, 1200);
+  const fresh = list.filter((p) => p.severity !== "info" && !before.some((b) => b.message === p.message && b.line === p.line));
+  if (!fresh.length) return "";
+  return `\n\nNew problems in this file (fix before finishing):\n${formatProblems(fresh, 10)}`;
+}
+
+async function execTool(call: ToolCall): Promise<string> {
+  let a: any;
+  try {
+    a = JSON.parse(call.function.arguments || "{}");
+  } catch {
+    return "Error: the tool arguments were not valid JSON.";
+  }
+  const root = state.root!;
+  const name = call.function.name;
+  if (!toolNames(mode).has(name)) return `Error: ${name} is not available in ${mode} mode.`;
+
+  switch (name) {
+    case "open_preview": {
+      const target = String(a.target ?? "");
+      await openPreview(/^https?:\/\//i.test(target) ? target : inRoot(target));
+      await new Promise((r) => setTimeout(r, 2500));
+      return formatPreviewLogs(false);
+    }
+    case "preview_console": {
+      if (!previewInfo().open) return "No preview is open. Use open_preview first.";
+      if (a.reload) {
+        reloadPreview(true);
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+      return formatPreviewLogs(!!a.errors_only);
+    }
+    case "propose_plan":
+      return "The plan is now shown to the user. Stop here and wait for their feedback. Don't repeat the plan in text.";
+    case "todo_write":
+      return `Task list updated (${(a.todos ?? []).filter((t: any) => t.status === "completed").length}/${(a.todos ?? []).length} done).`;
+    case "list_dir": {
+      const entries = await fs.readDir(inRoot(a.path));
+      if (!entries.length) return "(empty directory)";
+      return entries.slice(0, 1000).map((e) => (e.is_dir ? e.name + "/" : e.name)).join("\n") + (entries.length > 1000 ? `\n… and ${entries.length - 1000} more` : "");
+    }
+    case "read_file": {
+      const text = (await getFileContent(inRoot(a.path))).replace(/\r\n/g, "\n");
+      const lines = text.split("\n");
+      const start = Math.max(1, Number(a.start_line) || 1);
+      const end = Math.min(lines.length, Number(a.end_line) || start + 1999);
+      const body = lines.slice(start - 1, end).map((l, i) => `${start + i}\t${l.length > 2000 ? l.slice(0, 2000) + "…" : l}`).join("\n");
+      const more = end < lines.length ? `\n\n(File has ${lines.length} lines; showing ${start}-${end}. Use start_line/end_line to read more.)` : "";
+      return (body || "(empty file)") + more;
+    }
+    case "search_files": {
+      let res = await searchFiles(root, a.query, !!a.regex, false, 500);
+      if (a.path && a.path !== ".") {
+        const prefix = String(a.path).replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "") + "/";
+        res = res.filter((m) => m.path.startsWith(prefix));
+      }
+      if (!res.length) return "No matches.";
+      const out = res.slice(0, 200).map((m) => `${m.path}:${m.line}: ${m.text.trim().slice(0, 300)}`).join("\n");
+      return out + (res.length > 200 ? `\n… ${res.length - 200} more matches; refine the query.` : "");
+    }
+    case "find_files": {
+      const files = await fs.listFiles(root, 200_000);
+      const hits = files.map((f) => ({ f, s: fuzzyScore(String(a.pattern).replace(/\\/g, "/"), f) })).filter((x) => x.s > 0).sort((x, y) => y.s - x.s).slice(0, 50);
+      return hits.length ? hits.map((x) => x.f).join("\n") : "No files found.";
+    }
+    case "get_problems":
+      return getProblems(a);
+    case "codebase_search": {
+      if (!state.root) return "Error: no workspace open.";
+      try {
+        const hits = await invoke<any[]>("index_search", { root: state.root, query: String(a.query ?? ""), k: Math.min(Number(a.k) || 8, 25) });
+        if (!hits.length) return "No matches in the index.";
+        let list = hits.map((h) => `<hit path="${h.path}" lines="${h.start}-${h.end}" score="${h.score.toFixed(3)}">\n${String(h.text).slice(0, 2000)}\n</hit>`);
+        if (a.path && a.path !== ".") {
+          const prefix = String(a.path).replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "") + "/";
+          const filtered = hits.map((h, i) => ({ h, i })).filter((x) => x.h.path.startsWith(prefix));
+          if (filtered.length) list = filtered.map((x) => list[x.i]);
+        }
+        return list.join("\n\n");
+      } catch (err) {
+        const msg = String(err);
+        return /not built/i.test(msg) ? "Index not built. Use search_files instead, or tell the user to run \"Index: Build\"." : `Error: ${msg}`;
+      }
+    }
+    case "spawn_agent":
+      return "Error: spawn_agent must be handled by the loop, not execTool.";
+    case "web_search": {
+      const results = await invoke<{ title: string; url: string; snippet: string }[]>("web_search", { query: String(a.query ?? ""), max_results: Math.min(Number(a.max_results) || 8, 15) });
+      if (!results.length) return "No results.";
+      return results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.snippet}`).join("\n");
+    }
+    case "web_fetch": {
+      const url = String(a.url ?? "");
+      if (!/^https?:\/\//i.test(url)) return "Error: pass an absolute http(s) URL.";
+      const page = await invoke<{ status: number; content_type: string; final_url: string; body: string; truncated: boolean }>("fetch_url", { url });
+      if (page.status >= 400) return `Error: the site answered HTTP ${page.status}.`;
+      if (!page.body) return `Error: not a text page (${page.content_type || "unknown type"}).`;
+      let text: string, title = "";
+      if (/html/i.test(page.content_type) || /^\s*<(!doctype|html)/i.test(page.body)) {
+        const parsed = htmlToText(page.body);
+        text = parsed.text;
+        title = parsed.title;
+      } else {
+        text = page.body;
+      }
+      return cap(`# ${title || page.final_url}\n(${page.final_url})\n\n${text}`, 24_000);
+    }
+    case "edit_file": {
+      const path = inRoot(a.path);
+      const content = await getFileContent(path);
+      const oldS = withEol(String(a.old_string ?? ""), content);
+      const newS = withEol(String(a.new_string ?? ""), content);
+      if (!oldS) return "Error: old_string is empty. Use write_file to create files.";
+      const count = content.split(oldS).length - 1;
+      if (count === 0) return "Error: old_string was not found in the file. Read the file again and copy the exact text, including whitespace.";
+      if (count > 1 && !a.replace_all) return `Error: old_string appears ${count} times. Include more surrounding context to make it unique, or set replace_all.`;
+      track(path, content);
+      const next = a.replace_all ? content.split(oldS).join(newS) : content.replace(oldS, () => newS);
+      await setFileContent(path, next);
+      return `Edited ${relative(root, path)}${count > 1 ? ` (${count} replacements)` : ""}.${await checkProblemsSuffix(path)}`;
+    }
+    case "write_file": {
+      const path = inRoot(a.path);
+      const existed = await fs.exists(path);
+      const original = existed ? await getFileContent(path) : null;
+      track(path, original);
+      await setFileContent(path, original ? withEol(String(a.content ?? ""), original) : String(a.content ?? ""));
+      return `${existed ? "Overwrote" : "Created"} ${relative(root, path)}.${await checkProblemsSuffix(path)}`;
+    }
+    case "delete_file": {
+      const path = inRoot(a.path);
+      if (!(await fs.exists(path))) return "Error: file does not exist.";
+      track(path, await getFileContent(path).catch(() => ""));
+      await fs.remove(path);
+      handlePathMoved(path, null);
+      return `Deleted ${relative(root, path)}.`;
+    }
+    case "run_command": {
+      const command = String(a.command ?? "");
+      if (!state.settings["ai.autoApproveCommands"] && !commandAllowed(command)) {
+        const ok = await new Promise<{ ok: boolean; always?: boolean }>((resolve) => { pendingApproval = { id: call.id, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+        pendingApproval = null;
+        if (ok.always) allowCommand(command);
+        if (!ok.ok) return "The user declined to run this command.";
+      }
+      render();
+      const res = await runShell(root, command, Math.min(Number(a.timeout_seconds) || 120, 900));
+      if (res.timed_out) {
+        // Dev servers etc. keep running in the background; whatever was printed is still useful.
+        const out = [res.stdout.trimEnd(), res.stderr.trimEnd() ? `[stderr]\n${res.stderr.trimEnd()}` : ""].filter(Boolean).join("\n");
+        return cap(`The command hit the ${a.timeout_seconds || 120}s timeout and is still running in the background (likely a dev server — use open_preview to view it, or preview_console to read its logs).\n${out || "(no output yet — a server usually prints its URL after a few seconds; run_command with a longer timeout_seconds to capture it)"}`, 30_000);
+      }
+      const out = [res.stdout.trimEnd(), res.stderr.trimEnd() ? `[stderr]\n${res.stderr.trimEnd()}` : ""].filter(Boolean).join("\n");
+      return cap(`Exit code: ${res.code ?? "?"}\n${out || "(no output)"}`, 30_000);
+    }
+  }
+  return `Error: unknown tool ${name}`;
+}
+
+// ---------------- System prompt ----------------
+
+async function systemPrompt(): Promise<string> {
+  const root = state.root!;
+  let rules = "";
+  for (const f of ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".kodu/rules.md"]) {
+    const p = resolveInRoot(root, f)!;
+    if (await fs.exists(p)) rules += `\n<project_rules file="${f}">\n${cap(await fs.readFile(p).catch(() => ""), 15000)}\n</project_rules>\n`;
+  }
+  const top = await fs.readDir(root).catch(() => []);
+  const af = activeFile();
+  return `You are Kodu Agent, an expert software engineer pair-programming with the user inside the Kodu code editor on their computer.
+
+Environment: Windows, PowerShell. Workspace root: ${root}. Today is ${new Date().toDateString()}.
+Top-level entries: ${top.slice(0, 80).map((e) => (e.is_dir ? e.name + "/" : e.name)).join(", ")}
+${af ? `The user is viewing ${relative(root, af.path)} (cursor on line ${af.selection?.positionLineNumber ?? 1}).` : ""}
+${rules}
+${mode === "ask"
+    ? "You are in ASK mode: you can read and search the workspace but cannot modify files or run commands. Answer questions and, when useful, show proposed code in markdown code blocks."
+    : mode === "plan"
+    ? `You are in PLAN mode. Do not modify anything. Research the codebase with the read-only tools, then call propose_plan with a concrete implementation plan.
+- If the request is ambiguous in a way that would change the plan, ask 1-3 short clarifying questions in plain text instead of proposing a plan.
+- A good plan has: a 1-3 sentence overview; the files to create/change (as \`path\`) and why; a checklist of concrete steps written as "- [ ] " items, small enough to verify; how to test it; and risks or open questions.
+- Ground the plan in what you actually read: name real files, functions and conventions from this codebase.
+- When the user asks for changes, call propose_plan again with the complete revised plan.
+- After calling propose_plan, stop. Don't restate the plan in your reply.`
+    : `Guidelines:
+- Explore with list_dir, find_files, search_files and read_file before changing code. Read a file before editing it.
+- Make targeted changes with edit_file (old_string must be copied exactly from the file). Use write_file for new files or full rewrites.
+- Paths are relative to the workspace root and use forward slashes.
+- Use run_command to build, test or inspect (git status, npm test, cargo check, ...). The user may need to approve each command. Never start long-running servers or interactive programs.
+- Keep changes focused on the request, follow the existing code style, and don't add needless comments.
+- The user reviews your edits as diffs afterwards, so do the work rather than describing it.
+- For web pages, open them with open_preview and read preview_console (reload: true after a change) to find runtime errors and verify fixes.
+- For multi-step work (especially when implementing an approved plan), keep a checklist with todo_write: mark one item in_progress at a time and mark it completed as soon as it's done.`}
+- Attachments in the user's message (<attached_file>, <attached_folder>, <attached_link>, images) are already included: use them directly instead of opening or fetching them again.
+- Be concise. Finish with a short summary of what you did (or found). Reference code as \`path:line\` so the user can click it.
+- After editing TypeScript, JavaScript, JSON, CSS or HTML files, call get_problems on the files you changed and fix any errors you introduced before finishing.
+- For conceptual questions ("where does X happen?") prefer codebase_search; for exact strings or regex use search_files. codebase_search fails if the index isn't built — fall back to search_files.
+- Web: use web_search for current docs, versions, release notes or unfamiliar error messages, and web_fetch to read a specific page. Cite URLs when you use the web. Workspace facts come from the workspace, not the web.`;
+}
+
+type ApiMessage = Omit<ChatMessage, "content"> & { content: ChatMessage["content"] | ({ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } })[] };
+
+/** Summary text per chat id, persisted in chat.summary so a reload doesn't re-summarize. */
+const summaryCache = new Map<string, string>();
+let summarizing = false;
+
+function apiMessages(msgs: UIMsg[], sys: string, vision: boolean): ApiMessage[] {
+  const out: ApiMessage[] = [{ role: "system", content: sys }];
+  for (const m of msgs) {
+    if (m.role === "assistant" && !m.content && !m.tool_calls?.length) continue;
+    const msg: ApiMessage = { role: m.role, content: m.content || (m.tool_calls?.length ? null : "") };
+    if (m.images?.length) {
+      msg.content = vision
+        ? [{ type: "text", text: m.content ?? "" }, ...m.images.map((url) => ({ type: "image_url" as const, image_url: { url } }))]
+        : `${m.content ?? ""}\n\n(${m.images.length} image(s) were attached, but the current model can't see images.)`;
+    }
+    if (m.tool_calls?.length) msg.tool_calls = m.tool_calls;
+    if (m.tool_call_id) msg.tool_call_id = m.tool_call_id;
+    out.push(msg);
+    // The model ended its turn mid-work: re-prompt it at request time. The nudge
+    // exists only in the request — never as a stored or visible chat message.
+    if (m.role === "assistant" && m.stall) {
+      out.push({ role: "user", content: NUDGE_TEXT });
+    }
+  }
+  return out;
+}
+
+/**
+ * Shrinks the request: caps old tool results, then — over budget and with
+ * auto-summarize on — folds the oldest tool-call groups into a running summary.
+ * Fires automatically inside the loop; "Compact chat now" just forces it early.
+ * Returns the message list to send, or null while a summary request is in flight.
+ */
+async function compactMessages(msgs: UIMsg[], sys: string, model: string): Promise<UIMsg[] | null> {
+  if (!state.settings["ai.autoSummarize"]) return msgs;
+  // Old tool results dominate old turns; cap them before any summarizing.
+  let assistantSeen = 0;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.role === "assistant") { assistantSeen++; continue; }
+    if (m.role === "tool" && assistantSeen > 2 && (m.content?.length ?? 0) > 2_000) {
+      msgs[i] = { ...m, content: cap(m.content!, 2_000) + "\n… (older tool output trimmed; read the file again if needed)" };
+    }
+  }
+  const limit = summarizableLimit(msgs);
+  if (limit < 2) return msgs; // nothing old enough to fold away
+
+  // What a summary of msgs[0..limit) would leave us with.
+  const rest = msgs.slice(limit);
+  const baseText = summaryCache.get(chat.id) ?? "";
+  const range = msgs.slice(0, limit);
+  const extra = baseText ? [] : range;
+  // Budget check runs on the COMPACTED request: if the fresh range alone fits, keep everything verbatim.
+  const head = baseText ? `<summary_of_earlier_work>\n${baseText}\n</summary_of_earlier_work>` : "";
+  const compacted: UIMsg[] = baseText
+    ? [{ role: "user", content: head }, ...rest]
+    : msgs;
+  const used = apiMessages(compacted, sys, false).reduce((s, m) => s + Math.ceil(String(m.content ?? "").length / 4) + (m.tool_calls?.reduce((t, c) => t + Math.ceil(c.function.arguments.length / 4), 0) ?? 0), 0);
+  if (used <= contextBudget(model, sys)) return msgs;
+
+  if (summarizing) return null; // a summary is being generated; the caller waits
+
+  let text: string;
+  if (baseText && !extra.length) {
+    // The running summary is already covering everything summarizable but we're
+    // still over budget: extend it by re-summarizing summary+protected tail.
+    text = baseText;
+  } else {
+    summarizing = true;
+    try {
+      const prev = baseText ? `<previous_summary>\n${baseText}\n</previous_summary>\n\n` : "";
+      const s = await summarizeMessages(range, prev);
+      if (!s) return msgs;
+      text = s;
+      summaryCache.set(chat.id, s);
+      chat.summary = s;
+      saveChats();
+    } catch {
+      return msgs; // summarizer failed; send the full history rather than dropping context
+    } finally {
+      summarizing = false;
+    }
+  }
+  return [
+    { role: "user" as const, content: `<summary_of_earlier_work>\n${text}\n</summary_of_earlier_work>\n(Earlier messages in this conversation were condensed into the summary above. Trust it for past events; re-read files for their current contents.)` },
+    { role: "assistant" as const, content: "Understood, continuing with that context." },
+    ...rest,
+  ];
+}
+
+// ---------------- Command allowlist ----------------
+
+/** Per-repo command allowlist: `allow:<root>` → array of command prefixes. */
+function allowKey() {
+  return `allow:${state.root ? k(state.root) : "_"}`;
+}
+
+function allowList(): string[] {
+  return store.get<string[]>(allowKey(), []);
+}
+
+function commandAllowed(command: string): boolean {
+  const cmd = command.trim().toLowerCase();
+  return allowList().some((entry) => {
+    const e = entry.toLowerCase();
+    if (e.endsWith("*")) return cmd.startsWith(e.slice(0, -1));
+    return cmd === e || cmd.startsWith(e + " ") || cmd.startsWith(e + " &&");
+  });
+}
+
+/** Adds a command (its first word, or the first piped segment) to the repo allowlist. */
+/** Short label of what would be allowed, e.g. "npm run build*". */
+function allowLabel(command: string) {
+  const first = command.trim().split(/&&|\|\||;/)[0].trim();
+  return first.split(/\s+/).slice(0, 3).join(" ") + "*";
+}
+
+function allowCommand(command: string) {  const cmd = command.trim();
+  // "npm run build && x" → "npm run build"; "npm test | tee f" → "npm test"
+  const first = cmd.split(/&&|\|\||;/)[0].trim();
+  const base = first.split(/\s+/).slice(0, 3).join(" ").toLowerCase();
+  const entry = base.replace(/\\/g, "/").trim() + "*";
+  const list = allowList();
+  if (!list.includes(entry)) {
+    list.push(entry);
+    store.set(allowKey(), list);
+  }
+}
+
+// ---------------- Agent loop ----------------
+
+async function send() {
+  const text = inputEl.value.trim();
+  if (!text) return;
+  if (!state.root) return toast("Open a folder first so the agent can work in it.", "error");
+  if (running || editingQueued >= 0) return enqueue(text);
+
+  const ctx: Ctx[] = [];
+  const af = activeFile();
+  if (includeCurrent && af) {
+    const sel = af.selection;
+    if (sel && !sel.isEmpty()) ctx.push({ kind: "selection", path: af.path, startLine: sel.startLineNumber, endLine: sel.endLineNumber, text: af.model.getValueInRange(sel) });
+    else ctx.push({ kind: "file", path: af.path, startLine: sel?.positionLineNumber });
+  }
+  for (const c of chips) if (!ctx.some((x) => sameCtx(x, c))) ctx.push(c);
+
+  let content = text;
+  const images: string[] = [];
+  for (const c of ctx) {
+    if (c.kind === "file" && af && k(c.path) === k(af.path) && !chips.some((x) => k(x.path) === k(c.path))) {
+      content += `\n\n<current_file path="${relative(state.root, c.path)}" cursor_line="${c.startLine ?? 1}" />`;
+      continue;
+    }
+    content += `\n\n${await contextText(c, getFileContent)}`;
+    if (c.kind === "image" && c.dataUrl) images.push(c.dataUrl);
+  }
+  if (images.length && !modelInfo(modelFor(mode))?.tags.includes("vision")) {
+    toast(`${shortName(modelFor(mode))} can't see images, so the image was described by name only. Pick a model with "vision" to send images.`, "info", 7000);
+  }
+
+  chat.messages.push({ id: crypto.randomUUID(), role: "user", content, display: text, ctx, images: images.length ? images : undefined });
+  if (!chat.title) {
+    // Placeholder until the first run finishes; then a proper title is generated (see maybeGenerateTitle).
+    chat.title = text.slice(0, 60);
+    titlePending = true;
+  }
+  inputEl.value = "";
+  autosize();
+  chips = [];
+  includeCurrent = true;
+  await ensureCheckpoints();
+  await runAgent();
+}
+
+// ---------------- Message queue ----------------
+
+/** Sends immediately even while the agent is running: appends to the queue (Cursor-style). */
+function enqueue(text: string) {
+  // Defense in depth: the internal continue-prompt must never enter the queue
+  // (a pre-fix build once leaked it there, and auto-resume would re-send it).
+  if (text.startsWith("You stopped mid-task. Continue working")) return;
+  chat.queue ??= [];
+  const af = activeFile();
+  chat.queue.push({
+    id: crypto.randomUUID(),
+    text,
+    ctx: chips.map((c) => ({ ...c })),
+    currentRef: af && includeCurrent ? relative(state.root!, af.path) : undefined,
+  });
+  chips = [];
+  includeCurrent = true;
+  inputEl.value = "";
+  autosize();
+  renderQueue();
+  render();
+}
+
+/** Runs queued messages one after another until the queue is empty or the user starts editing one. */
+let queueLoopRunning = false;
+async function runQueued() {
+  if (queueLoopRunning) return;
+  queueLoopRunning = true;
+  try {
+    while (chat.queue?.length && editingQueued < 0) {
+      if (running) {
+        await new Promise<void>((r) => {
+          const check = setInterval(() => { if (!running) { clearInterval(check); r(); } }, 200);
+        });
+        if (editingQueued >= 0) return;
+        continue;
+      }
+      const item = chat.queue[0];
+      chat.queue.shift();
+      renderQueue();
+      await sendQueued(item);
+    }
+  } finally {
+    queueLoopRunning = false;
+    renderQueue();
+  }
+}
+
+/** Builds a queued message into a real user message and runs it. */
+async function sendQueued(item: Queued) {
+  const ctx: Ctx[] = item.ctx.map((c) => ({ ...c }));
+  let content = item.text;
+  const images: string[] = [];
+  const af = activeFile();
+  for (const c of ctx) {
+    if (c.kind === "file" && af && k(c.path) === k(af.path)) {
+      content += `\n\n<current_file path="${relative(state.root!, c.path)}" cursor_line="${c.startLine ?? 1}" />`;
+      continue;
+    }
+    content += `\n\n${await contextText(c, getFileContent)}`;
+    if (c.kind === "image" && c.dataUrl) images.push(c.dataUrl);
+  }
+  chat.messages.push({ id: crypto.randomUUID(), role: "user", content, display: item.text, ctx, images: images.length ? images : undefined });
+  if (!chat.title) { chat.title = item.text.slice(0, 60); titlePending = true; }
+  await ensureCheckpoints();
+  await runAgent();
+}
+
+function queueItems(): Queued[] {
+  return chat.queue ?? [];
+}
+
+function removeQueued(id: string) {
+  chat.queue = queueItems().filter((q) => q.id !== id);
+  renderQueue();
+  render();
+}
+
+/** Starts editing a queued message: the queue pauses (nothing further runs until editing ends). */
+function editQueued(id: string) {
+  const idx = queueItems().findIndex((q) => q.id === id);
+  if (idx < 0) return;
+  editingQueued = idx;
+  const item = queueItems()[idx];
+  inputEl.value = item.text;
+  chips = item.ctx.map((c) => ({ ...c }));
+  autosize();
+  renderQueue();
+  renderChips();
+  inputEl.focus();
+}
+
+/** Saves an in-progress edit and unblocks the queue. */
+function doneEditingQueued(sendNow: boolean) {
+  const item = queueItems()[editingQueued];
+  editingQueued = -1;
+  if (item) {
+    item.text = inputEl.value.trim();
+    item.ctx = chips.map((c) => ({ ...c }));
+  }
+  inputEl.value = "";
+  autosize();
+  chips = [];
+  includeCurrent = true;
+  renderQueue();
+  if (sendNow && item?.text) void sendQueuedImmediately(item);
+  else void runQueued();
+}
+
+/** Jump the queue: send this edited message next, then continue with the rest. */
+async function sendQueuedImmediately(item: Queued) {
+  chat.queue = queueItems().filter((q) => q.id !== item.id);
+  renderQueue();
+  await sendQueued(item);
+  void runQueued();
+}
+
+/** Moves a queued message between rows (drag handle or arrows). */
+function moveQueued(id: string, dir: -1 | 1) {
+  const list = queueItems();
+  const idx = list.findIndex((q) => q.id === id);
+  const to = idx + dir;
+  if (idx < 0 || to < 0 || to >= list.length) return;
+  const [x] = list.splice(idx, 1);
+  list.splice(to, 0, x);
+  if (editingQueued === idx) editingQueued = to;
+  renderQueue();
+  render();
+}
+
+function renderQueue() {
+  if (!queueEl) return;
+  const items = queueItems();
+  const editing = editingQueued >= 0;
+  queueEl.classList.toggle("hidden", !items.length && !editing);
+  // Diff by row: the queue re-renders on every streaming token, and rebuilding
+  // the DOM each time both flickers and swallows clicks mid-press. Rows keyed by
+  // item id are reused as long as their content is unchanged.
+  const sig = (s: string) => `${items.length}|${editing}|${s}`;
+  const want: { key: string; build: () => HTMLElement }[] = [];
+  if (editing) {
+    want.push({
+      key: sig("editing"),
+      build: () => h("div", { class: "queue-row editing" },
+        icon("edit", "queue-icon"),
+        h("span", { class: "queue-text" }, `Editing queued message ${editingQueued + 1} — the queue is paused until you finish`),
+        h("span", { class: "spacer" }),
+        h("button", { class: "btn small", onclick: () => doneEditingQueued(false) }, "Save"),
+        h("button", { class: "btn small primary", onclick: () => doneEditingQueued(true) }, "Send now")),
+    });
+  } else {
+    items.forEach((item, i) => {
+      want.push({
+        key: sig(`${item.id}:${i}:${item.text.length}:${item.ctx.length}`),
+        build: () => h("div", { class: "queue-row", title: item.text },
+          icon("clock", "queue-icon"),
+          h("span", { class: "queue-text" }, `${i + 1}. ${item.text}`),
+          h("span", { class: "spacer" }),
+          i > 0 ? iconButton("arrow-up", "Move up", () => moveQueued(item.id, -1)) : null,
+          i < items.length - 1 ? iconButton("arrow-down", "Move down", () => moveQueued(item.id, 1)) : null,
+          iconButton("edit", "Edit (pauses the queue)", () => editQueued(item.id)),
+          iconButton("trash", "Remove from queue", () => removeQueued(item.id)),
+          h("button", { class: "btn small", onclick: () => void sendQueuedImmediately(item) }, "Send now")),
+      });
+    });
+    if (items.length) {
+      want.push({
+        key: sig("note"),
+        build: () => h("div", { class: "queue-note muted" },
+          `${items.length} message${items.length > 1 ? "s" : ""} queued — they run after the current turn${editing ? " (paused while editing)" : ""}`),
+      });
+    }
+  }
+  // Reconcile: reuse rows whose key matches, drop the rest, append the new.
+  const existing = [...queueEl.children] as HTMLElement[];
+  const keep = new Map<string, HTMLElement>();
+  for (const el of existing) {
+    const key = el.dataset.qkey ?? "";
+    if (key && want.some((w) => w.key === key) && !([...keep.values()].includes(el))) keep.set(key, el);
+    else el.remove();
+  }
+  let cursor = 0;
+  for (const w of want) {
+    const kept = keep.get(w.key);
+    if (kept) {
+      // Reorder to match; kept nodes stay untouched so in-flight clicks survive.
+      const ref = queueEl.children[cursor] ?? null;
+      if (ref !== kept) queueEl.insertBefore(kept, ref);
+      cursor = [...queueEl.children].indexOf(kept) + 1;
+    } else {
+      const el = w.build();
+      el.dataset.qkey = w.key;
+      const ref = queueEl.children[cursor] ?? null;
+      queueEl.insertBefore(el, ref);
+      cursor = [...queueEl.children].indexOf(el) + 1;
+    }
+  }
+}
+
+async function runAgent(modelOverride?: string) {
+  running = new AbortController();
+  const model = modelOverride || modelFor(mode);
+  const signal = running.signal;
+  render();
+  try {
+    const sys = await systemPrompt();
+    sysForMeter = sys;
+    await runLoop({ msgs: chat.messages, sys, model, tools: TOOLS.filter((t) => toolNames(mode).has(t.function.name)), maxSteps: state.settings["ai.maxSteps"], keepGoing: true });
+  } finally {
+    pendingApproval?.resolve(false);
+    pendingApproval = null;
+    running = null;
+    await hashTouchedFiles();
+    persistCheckpoints();
+    saveChats();
+    render();
+    bus.emit("ai-cost");
+  }
+  await maybeGenerateTitle();
+  // The queue waits for the turn to end, then runs the next message (paused while one is being edited).
+  // After a manual Stop the queue stays put — the user decides when to continue.
+  if (editingQueued < 0 && !signal.aborted) void runQueued();
+}
+
+/** After the first run of a chat, replaces the placeholder title with a short generated one. */
+let titlePending = false;
+async function maybeGenerateTitle() {
+  if (!titlePending || running || !state.root) return;
+  titlePending = false;
+  const first = chat.messages.find((m) => m.role === "user");
+  const answer = [...chat.messages].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
+  if (!first || !answer) return;
+  try {
+    const out = await complete({
+      model: state.settings["ai.editModel"],
+      max_tokens: 24,
+      messages: [
+        { role: "system", content: "Write a 2-5 word title for this coding-conversation exchange. Use the language of the request. Output only the title: no quotes, no trailing period. Focus on the task (e.g. \"Fix auth redirect loop\", \"Add dark mode toggle\", \"Refactor API client\")." },
+        { role: "user", content: `Request: ${first.display ?? first.content ?? ""}\n\nAssistant response (may be summarized):\n${cap(answer, 4000)}` },
+      ],
+    });
+    const title = out.trim().replace(/^["'#\s]+|["'.\s]+$/g, "").slice(0, 60);
+    if (title) {
+      chat.title = title;
+      saveChats();
+      render();
+    }
+  } catch {
+    /* keep the placeholder */
+  }
+}
+
+/** After a run, record the content hash the agent last wrote, for later manual-edit warnings. */
+async function hashTouchedFiles() {
+  const turn = currentTurnMsg();
+  if (!turn?.id) return;
+  const list = cps[turn.id] ?? [];
+  for (const f of list) {
+    if (f.writtenHash) continue;
+    try {
+      if (await fs.exists(f.path)) f.writtenHash = contentHash(await fs.readFile(f.path));
+    } catch { /* deleted mid-run */ }
+  }
+}
+
+/** Tool definition in OpenAI function format. */
+interface ToolDef { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }
+
+interface LoopOpts {
+  /** The message array the loop reads and appends to (not necessarily `chat.messages`). */
+  msgs: UIMsg[];
+  sys: string;
+  model: string;
+  tools: ToolDef[];
+  maxSteps: number;
+  /** Called instead of the global render (sub-agents stream into their parent card). */
+  onChange?: () => void;
+  /** Auto-extend the budget while the agent makes progress (off for sub-agents). */
+  keepGoing?: boolean;
+}
+
+/** True when the latest todo_write list in `msgs` still has pending items. */
+function todoListIncomplete(msgs: UIMsg[]): boolean {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    for (const t of msgs[i].tool_calls ?? []) {
+      if (t.function.name !== "todo_write") continue;
+      try {
+        const todos = JSON.parse(t.function.arguments || "{}").todos ?? [];
+        return todos.some((x: { status: string }) => x.status !== "completed");
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+/** Completed-item count of the latest todo_write list in `msgs` (-1 = none). */
+function todoCompletedCount(msgs: UIMsg[]): number {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    for (const t of msgs[i].tool_calls ?? []) {
+      if (t.function.name !== "todo_write") continue;
+      try {
+        return (JSON.parse(t.function.arguments || "{}").todos ?? []).filter((x: { status: string }) => x.status === "completed").length;
+      } catch {
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+/** Nudge for an incomplete task list, injected at request time (never stored). */
+const NUDGE_TEXT = "Your task list still has items that are not completed. Continue working through the remaining tasks (keep exactly one in_progress). Do not reply with a summary until every task is completed — or update the list if a task turned out to be unnecessary.";
+
+/**
+ * The stream → tools → repeat cycle, usable for the main chat and for sub-agents.
+ *
+ * Budget model: `maxSteps` is the initial work budget; while the agent is
+ * productive the budget auto-extends in chunks up to the ceiling, so long
+ * tasks never hit an artificial wall (and never need "continue" prompts).
+ * Unproductiveness — identical call signatures repeated with no task-list
+ * progress, or runs of errors — is counted; enough of it stops the run.
+ */
+async function runLoop({ msgs, sys, model, tools, maxSteps, onChange, keepGoing }: LoopOpts) {
+  const signal = running!.signal;
+  const render = onChange ?? (() => scheduleRender());
+  const chunk = Math.max(5, maxSteps);
+  const ceiling = keepGoing ? Math.max(chunk, state.settings["ai.maxStepsCeiling"] ?? 200) : chunk;
+  let budget = chunk;
+  let step = 0;
+  let nudges = 0; // request-time nudges when the model stops with an open todo list
+  let unproductive = 0; // consecutive steps with no new work (repeat calls / errors)
+  let lastCompleted = -1; // todo completed count, to detect task progress
+  const seenCalls = new Set<string>(); // signatures of executed tool-call batches
+  while (step < budget) {
+    step++;
+    const assistant: UIMsg = { role: "assistant", content: "", tool_calls: [] };
+    msgs.push(assistant);
+    render();
+    let usage: Usage | null = null;
+    const t0 = performance.now();
+    let tFirst = 0;
+    let tThink = 0;
+    const endThinking = () => { if (tThink && assistant.thinkMs === undefined) assistant.thinkMs = performance.now() - tThink; };
+    try {
+      // Compaction runs before each request; a summary in flight means this step waits.
+      let apiMsgs: ApiMessage[] | null = null;
+      while (!apiMsgs) {
+        const compacted = await compactMessages(msgs, sys, model);
+        if (compacted) apiMsgs = apiMessages(compacted, sys, !!modelInfo(model)?.tags.includes("vision"));
+        else await new Promise((r) => setTimeout(r, 300));
+      }
+      await streamChat({ model, messages: apiMsgs, tools }, (chunk) => {
+        if (chunk.usage) usage = chunk.usage;
+        const d = chunk.choices?.[0]?.delta;
+        if (!d) return;
+        const r = d.reasoning ?? d.reasoning_content
+          ?? (Array.isArray(d.reasoning_details) ? d.reasoning_details.map((x: any) => x?.text ?? x?.summary ?? "").join("") : undefined);
+        if (!tFirst && (d.content || d.tool_calls || r)) tFirst = performance.now();
+        if (typeof r === "string" && r) {
+          if (!tThink) tThink = performance.now();
+          assistant.reasoning = (assistant.reasoning ?? "") + r;
+        }
+        if (d.content || d.tool_calls?.length) endThinking();
+        if (typeof d.content === "string") assistant.content += d.content;
+        for (const tc of d.tool_calls ?? []) {
+          const i = tc.index ?? assistant.tool_calls!.length;
+          const slot = (assistant.tool_calls![i] ??= { id: "", type: "function", function: { name: "", arguments: "" } });
+          if (tc.id) slot.id = tc.id;
+          if (tc.function?.name && !slot.function.name) slot.function.name = tc.function.name;
+          if (tc.function?.arguments) slot.function.arguments += tc.function.arguments;
+        }
+        scheduleRender();
+      }, signal);
+    } catch (err) {
+      assistant.error = String((err as Error).message ?? err);
+      const access = accessFromError(assistant.error);
+      if (access) setModelAccess(model, access);
+      break;
+    } finally {
+      endThinking();
+      // Consume stall flags: each one must inject the continue-prompt for exactly
+      // one request, then be cleared so it can't re-inject in later requests.
+      for (const m of msgs) delete m.stall;
+      assistant.tool_calls = (assistant.tool_calls ?? []).filter(Boolean);
+      assistant.tool_calls.forEach((tc) => { tc.id ||= "call_" + crypto.randomUUID().slice(0, 8); });
+      if (!assistant.tool_calls.length) delete assistant.tool_calls;
+      assistant.cost = noteUsage(model, usage);
+      chat.cost += assistant.cost;
+      if (usage && tFirst) {
+        const u = usage as Usage;
+        recordModelStats(model, { ttftMs: tFirst - t0, outTokens: u.completion_tokens, genMs: performance.now() - tFirst, cost: assistant.cost });
+        setModelAccess(model, "ok");
+      }
+    }
+    if (signal.aborted) break;
+    if (!assistant.tool_calls?.length) {
+      // A finished-looking turn isn't finished if the task list still has open items.
+      if (todoListIncomplete(msgs) && nudges < 3) {
+        nudges++;
+        assistant.stall = "todo"; // prompt is injected at request time (see apiMessages)
+        budget += chunk; // still working → extend the budget
+        continue;
+      }
+      break; // the model ended its turn on purpose; that's the real stop signal
+    }
+
+    // Sub-agent calls are batched: explores run in parallel, generals one at a time.
+    const spawns = assistant.tool_calls.filter((c) => c.function.name === SPAWN_TOOL);
+    const spawnResults = spawns.length ? await execSubagents(spawns, assistant, signal) : new Map<string, string>();
+
+    for (const call of assistant.tool_calls) {
+      let result: string;
+      if (spawnResults.has(call.id)) result = spawnResults.get(call.id)!;
+      else if (signal.aborted) result = "Cancelled by the user.";
+      else {
+        try {
+          result = await execTool(call);
+        } catch (err) {
+          result = `Error: ${(err as Error).message ?? err}`;
+        }
+      }
+      msgs.push({ role: "tool", tool_call_id: call.id, content: cap(result) });
+      render();
+    }
+
+    // Unproductiveness detection: repeating the same batch of calls, or run of
+    // errors, with no task-list progress, counts toward stopping.
+    const signature = assistant.tool_calls.map((c) => `${c.function.name}:${(c.function.arguments || "").slice(0, 200)}`).join("|");
+    const completed = todoCompletedCount(msgs);
+    const progressed = completed > lastCompleted;
+    const errored = assistant.tool_calls.every((c) => {
+      const r = msgs[msgs.length - assistant.tool_calls!.length + assistant.tool_calls!.indexOf(c)];
+      return r?.role === "tool" && (r.content ?? "").startsWith("Error");
+    });
+    if (!progressed && (seenCalls.has(signature) || errored)) unproductive++;
+    else unproductive = 0;
+    lastCompleted = completed;
+    seenCalls.add(signature);
+    // Productive → extend the budget so long tasks never hit a wall.
+    if (step >= budget && unproductive < 3) budget = Math.min(ceiling, budget + chunk);
+    if (unproductive >= 5) {
+      assistant.content = (assistant.content ? assistant.content + "\n\n" : "") + "*(stopped: repeating the same work without progress)*";
+      break;
+    }
+    // A proposed plan ends the turn: the user reviews it before anything else happens.
+    if (signal.aborted || assistant.tool_calls.some((c) => c.function.name === "propose_plan")) break;
+    if (msgs === chat.messages) saveChats(); // each step is durable, so a reload mid-run resumes cleanly
+  }
+  // Every tool call needs a result, or the next request is rejected.
+  const answered = new Set(msgs.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
+  for (const m of [...msgs]) for (const tc of m.tool_calls ?? []) {
+    if (!answered.has(tc.id)) msgs.push({ role: "tool", tool_call_id: tc.id, content: "Cancelled by the user." });
+  }
+}
+
+// ---------------- Sub-agents ----------------
+
+const SPAWN_TOOL = "spawn_agent";
+
+/** Tools a sub-agent may use: read-only research, or research + file edits. No commands, no nested spawns. */
+function subagentTools(kind: "explore" | "general"): ToolDef[] {
+  const names: Set<string> = kind === "general"
+    ? new Set([...READ_ONLY, "edit_file", "write_file", "delete_file"])
+    : new Set(READ_ONLY);
+  return TOOLS.filter((t) => names.has(t.function.name));
+}
+
+function subagentSystem(kind: "explore" | "general", task: string): string {
+  return `You are a focused sub-agent inside Kodu's AI agent. You cannot see the parent conversation.
+Environment: Windows, PowerShell. Workspace root: ${state.root}. Today is ${new Date().toDateString()}.
+Your task: ${task}
+${kind === "explore"
+    ? "You are read-only: research with the tools and answer with your findings in markdown, citing paths as path:line."
+    : "You may edit files to complete the task, but cannot run terminal commands. Make focused edits; the parent agent will review them."}
+Finish with a complete, self-contained final answer — the parent sees only that.`;
+}
+
+/** Runs one sub-agent to completion; returns its final answer (and cost) for the parent's tool result. */
+async function runSubagent(call: ToolCall, kind: "explore" | "general", task: string, description: string, parentAssistant: UIMsg): Promise<string> {
+  const model = state.settings["ai.subagentModel"] || modelFor(mode);
+  const msgs: UIMsg[] = [{ role: "user", content: task }];
+  parentAssistant.subs ??= {};
+  parentAssistant.subs[call.id] = msgs;
+  await runLoop({ msgs, sys: subagentSystem(kind, task), model, tools: subagentTools(kind), maxSteps: state.settings["ai.subagentMaxSteps"], onChange: () => scheduleRender() }); // no keepGoing: sub-agents must return, not stall silently
+  const lastText = [...msgs].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
+  const steps = msgs.filter((m) => m.role !== "tool").length;
+  const cost = msgs.reduce((s, m) => s + (m.cost ?? 0), 0);
+  const err = msgs.some((m) => m.error);
+  return `${err ? "Sub-agent hit an error; partial results follow.\n\n" : ""}${lastText || "(the sub-agent produced no final text)"}\n\n[sub-agent: ${description} · ${steps} steps · ${formatCost(cost)}]`;
+}
+
+/** Runs the spawn_agent calls of one assistant message: explores in parallel, generals sequentially. */
+async function execSubagents(calls: ToolCall[], parentAssistant: UIMsg, signal: AbortSignal): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const parsed = calls.map((c) => {
+    let a: any = {};
+    try { a = JSON.parse(c.function.arguments || "{}"); } catch { /* malformed below */ }
+    const kind: "explore" | "general" = a.kind === "general" ? "general" : "explore";
+    return { c, kind, task: String(a.task ?? ""), description: String(a.description ?? "Subagent") };
+  });
+  const runOne = async (p: { c: ToolCall; kind: "explore" | "general"; task: string; description: string }) => {
+    if (signal.aborted) { out.set(p.c.id, "Cancelled by the user."); return; }
+    try {
+      out.set(p.c.id, await runSubagent(p.c, p.kind, p.task, p.description, parentAssistant));
+    } catch (err) {
+      out.set(p.c.id, `Error: ${(err as Error).message ?? err}`);
+    }
+    scheduleRender();
+  };
+  const explores = parsed.filter((p) => p.kind === "explore" && p.task);
+  const generals = parsed.filter((p) => p.kind === "general" && p.task);
+  await Promise.all([...explores.map(runOne), generals.reduce((chain, p) => chain.then(() => runOne(p)), Promise.resolve() as Promise<void>)]);
+  return out;
+}
+
+function stop() {
+  pendingApproval?.resolve(false);
+  running?.abort();
+}
+
+// ---------------- Changes review ----------------
+
+async function reviewChange(c: Change) {
+  const exists = await fs.exists(c.path);
+  const rel = state.root ? relative(state.root, c.path) : c.path;
+  await openDiff({
+    id: `agent:${k(c.path)}`,
+    title: `${basename(c.path)} (AI changes)`,
+    tooltip: `${rel} — before ↔ after AI edits`,
+    original: c.original ?? "",
+    ...(exists ? { modifiedPath: c.path } : { modifiedText: "" }),
+    languagePath: c.path,
+    actions: [
+      { label: "Reject", icon: "discard", run: () => rejectChange(c) },
+      { label: "Accept", icon: "check", primary: true, run: () => acceptChange(c) },
+    ],
+  });
+}
+
+function acceptChange(c: Change) {
+  changes.delete(k(c.path));
+  closeDiff(`agent:${k(c.path)}`);
+  renderChanges();
+}
+
+async function rejectChange(c: Change) {
+  try {
+    if (c.original === null) {
+      if (await fs.exists(c.path)) await fs.remove(c.path);
+      handlePathMoved(c.path, null);
+    } else await setFileContent(c.path, c.original);
+  } catch (err) {
+    toast(`Could not revert ${basename(c.path)}: ${err}`, "error");
+    return;
+  }
+  changes.delete(k(c.path));
+  closeDiff(`agent:${k(c.path)}`);
+  renderChanges();
+}
+export async function rejectAll() {
+  if (!changes.size || !(await confirmBox(`Revert all AI changes to ${changes.size} file(s)?`, "Revert All", true))) return;
+  for (const c of [...changes.values()]) await rejectChange(c);
+}
+
+export function acceptAll() {
+  for (const c of [...changes.values()]) acceptChange(c);
+}
+
+function renderChanges() {
+  if (!changesEl) return;
+  saveChanges();
+  clear(changesEl);
+  changesEl.classList.toggle("hidden", !changes.size);
+  if (!changes.size) return;
+  const collapsed = store.get("changes:collapsed", false);
+  changesEl.classList.toggle("collapsed", collapsed);
+  const list = h("div", { class: "changes-list" });
+  for (const c of changes.values()) {
+    const rel = state.root ? relative(state.root, c.path) : c.path;
+    list.append(h("div", { class: "change-row", title: rel, onclick: () => reviewChange(c) },
+      icon(c.original === null ? "diff-added" : "diff-modified"), h("span", { class: "change-name" }, basename(c.path)), h("span", { class: "muted" }, rel),
+      h("span", { class: "spacer" }),
+      iconButton("discard", "Reject", () => rejectChange(c)), iconButton("check", "Accept", () => acceptChange(c))));
+  }
+  const head = h("div", { class: "changes-head", onclick: () => { store.set("changes:collapsed", !collapsed); renderChanges(); } },
+    icon("chevron-down", "twisty"), icon("edit"), h("span", null, `${changes.size} file${changes.size > 1 ? "s" : ""} changed by AI`),
+    h("span", { class: "changes-count" }, collapsed ? "click to expand" : ""),
+    h("span", { class: "spacer" }));
+  const actions = h("span", { class: "changes-actions" },
+    h("button", { class: "btn small", onclick: (e: MouseEvent) => { e.stopPropagation(); void rejectAll(); } }, "Reject all"),
+    h("button", { class: "btn small primary", onclick: (e: MouseEvent) => { e.stopPropagation(); acceptAll(); } }, "Accept all"));
+  head.append(actions);
+  changesEl.append(head, list);
+}
+
+// The unreviewed changes survive a reload. Originals are capped so localStorage doesn't overflow.
+const CHANGES_KEY = () => `changes:${state.root ? k(state.root) : "_"}`;
+const MAX_SAVED_ORIGINAL = 200_000;
+
+function saveChanges() {
+  if (!state.root || !changesEl) return;
+  let total = 0;
+  const list: Change[] = [];
+  for (const c of changes.values()) {
+    if (c.original && c.original.length > MAX_SAVED_ORIGINAL) continue;
+    total += (c.original?.length ?? 0) + c.path.length;
+    if (total > 2_000_000) { list.length = 0; break; }
+    list.push(c);
+  }
+  store.set(CHANGES_KEY(), list);
+}
+
+async function restoreChanges() {
+  if (!state.root) return;
+  for (const c of store.get<Change[]>(CHANGES_KEY(), [])) {
+    if (c.original === null || (await fs.exists(c.path).catch(() => false))) changes.set(k(c.path), c);
+  }
+  renderChanges();
+}
+
+// ---------------- Rendering ----------------
+
+const md = new Marked({
+  gfm: true,
+  renderer: {
+    html({ text }) {
+      return escapeHtml(text);
+    },
+    code({ text, lang }) {
+      const l = escapeHtml((lang ?? "").split(/\s/)[0]);
+      return `<div class="code-block"><div class="code-head"><span>${l}</span><span class="spacer"></span><button class="code-btn" data-act="insert" title="Insert at cursor">Insert</button><button class="code-btn" data-act="copy">Copy</button></div><pre><code data-lang="${l}">${escapeHtml(text)}</code></pre></div>`;
+    },
+  },
+});
+
+const LANG_ALIAS: Record<string, string> = {
+  ts: "typescript", tsx: "typescript", js: "javascript", jsx: "javascript", py: "python", sh: "shell", bash: "shell", zsh: "shell",
+  ps1: "powershell", pwsh: "powershell", rs: "rust", luau: "lua", yml: "yaml", md: "markdown", cs: "csharp", "c++": "cpp", html: "html", json: "json",
+};
+
+const msgCache = new WeakMap<object, { sig: string; el: HTMLElement }>();
+let renderQueued = false;
+function scheduleRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => { renderQueued = false; render(); });
+}
+
+function render() {
+  if (!messagesEl) return;
+  const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
+  titleEl.textContent = chat.title || "New Chat";
+  const results = new Map(chat.messages.filter((m) => m.role === "tool").map((m) => [m.tool_call_id!, m]));
+  const els: HTMLElement[] = [];
+  if (!chat.messages.length) els.push(emptyState());
+  const last = chat.messages[chat.messages.length - 1];  // A turn is the user message, or the run of assistant steps (thinking, tool calls, text) between two user messages.
+  const turns: UIMsg[][] = [];
+  for (const m of chat.messages) {
+    if (m.role === "tool") continue;
+    const cur = turns[turns.length - 1];
+    // Assistant steps and internal nudges continue the current turn; only real user messages start one.
+    const boundary = m.role === "user" && !m.nudge;
+    // A nudge must never become its own turn (it would render as a fake user
+    // bubble); fold it into whatever turn is open.
+    if (m.nudge && cur) cur.push(m);
+    else if (!boundary && cur && cur[0].role === "assistant") cur.push(m);
+    else turns.push([m]);
+  }
+  for (const turn of turns) {
+    const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.cost, m === last, !!running,
+      JSON.stringify(m.tool_calls?.map((t) => [t.function.arguments.length, results.get(t.id)?.content?.length, expanded.has(t.id), pendingApproval?.id === t.id, changes.has(toolPathKey(t)), latestCallId(t.function.name) === t.id, m.subs?.[t.id]?.length])), subsSig(m), m.id ? `${cps[m.id]?.length ?? 0}:${cpsGen}` : 0].join("|")).join("||")
+      + "#" + expanded.size;
+    const cached = msgCache.get(turn[0]);
+    if (cached && cached.sig === sig) { els.push(cached.el); continue; }
+    const el = turn[0].role === "user" ? userEl(turn[0]) : assistantTurnEl(turn, results, last, subsOf(turn));
+    msgCache.set(turn[0], { sig, el });
+    els.push(el);
+  }
+  messagesEl.replaceChildren(...els);
+  if (planTab) renderPlanTab();
+  const busy = !last || last.role !== "assistant" || (!last.content && !last.reasoning && !last.tool_calls?.length);
+  if (running && (busy || pendingApproval)) {
+    const q = queueItems().length;
+    messagesEl.append(h("div", { class: "thinking" }, icon("sparkle"), h("span", { class: "dots" }),
+      pendingApproval ? "Waiting for your approval" : q ? `Working… (+${q} queued)` : "Working…"));
+  }
+  if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+  sendBtn.replaceChildren(icon(running ? "debug-stop" : "send"));
+  sendBtn.title = running ? "Stop (Esc)" : "Send (Enter)";
+  sendBtn.classList.toggle("stop", !!running);
+  costEl.textContent = chat.cost ? formatCost(chat.cost) : "";
+  costEl.title = "Cost of this chat";
+  updateCompactHint();
+  updateCtxMeter();
+  renderChatTabs();
+  renderQueue();
+  renderChips();
+}
+
+/** Tab strip: one tab per saved chat (plus the active one), close buttons, + at the end. */
+function renderChatTabs() {
+  if (!chatTabsEl) return;
+  const list = chats.filter((c) => c.messages.length || c.queue?.length);
+  const activeIn = list.some((c) => c.id === chat.id);
+  const tabs = activeIn ? list : [chat, ...list];
+  clear(chatTabsEl);
+  const label = (c: Chat) => c.title || (c.messages.length ? "Untitled" : "New Chat");
+  for (const c of tabs) {
+    const active = c.id === chat.id;
+    const busy = active && !!running;
+    chatTabsEl.append(h("div", { class: `chat-tab ${active ? "active" : ""}`, title: label(c) },
+      h("span", { class: "chat-tab-label", onclick: () => switchChat(c) }, label(c) + (busy ? " ●" : "")),
+      h("span", { class: "chat-tab-close", title: active ? "Close tab (chat is kept in history)" : "Close tab", onclick: (e: MouseEvent) => { e.stopPropagation(); closeChatTab(c); } }, "×")));
+  }
+}
+
+/** Switches to another chat without stopping a run in the current one — no: a
+ *  run must stop first, since the loop writes to chat.messages. */
+function switchChat(c: Chat) {
+  if (c.id === chat.id) return;
+  if (running) stop();
+  saveChats();
+  chat = c;
+  hydrateSummary(c);
+  cpsLoadedFor = "";
+  cps = {};
+  editingQueued = -1;
+  if (state.root) store.set(lastChatKey(), c.id);
+  repairMessages(c.messages);
+  changes.clear();
+  renderChanges();
+  void restoreChanges();
+  render();
+  inputEl.focus();
+  void runQueued(); // resume this chat's queue if it has one
+}
+
+/** Closes a tab. The chat stays in history unless it's empty. */
+function closeChatTab(c: Chat) {
+  const isEmpty = !c.messages.length && !c.queue?.length;
+  if (isEmpty) {
+    chats = chats.filter((x) => x.id !== c.id);
+    store.set(chatsKey(), chats);
+  }
+  if (c.id === chat.id) {
+    const rest = chats.filter((x) => x.id !== c.id);
+    const next = rest[0];
+    if (next) switchChat(next);
+    else newChat(); // keeps lastChatKey="" and renders an empty chat
+    if (isEmpty) { renderChatTabs(); return; }
+  }
+  renderChatTabs();
+}
+
+/** Cheap signature of a message's sub-agent transcripts, so the cache redraws while they stream. */
+function subsSig(m: UIMsg): string {
+  const subs = m.subs;
+  if (!subs) return "";
+  return Object.entries(subs).map(([id, msgs]) => `${id}:${msgs.length}:${msgs[msgs.length - 1]?.content?.length ?? 0}`).join(",");
+}
+
+function toolPathKey(t: ToolCall) {  try {
+    const a = JSON.parse(t.function.arguments);
+    return a.path && state.root ? k(resolveInRoot(state.root, a.path) ?? "") : "";
+  } catch {
+    return "";
+  }
+}
+
+function emptyState() {
+  const tips = mode === "agent"
+    ? ["Explain how this project is structured", "Find and fix the bug in the current file", "Add error handling to the selected code", "Write tests for the current file"]
+    : mode === "plan"
+    ? ["Plan a new feature for this project", "Plan a refactor of the current file", "Plan how to add tests to this project"]
+    : ["Explain the current file", "Where is the main entry point?", "How does the build work?"];
+  return h("div", { class: "chat-empty" },
+    h("div", { class: "chat-empty-logo" }, icon("sparkle")),
+    h("div", { class: "chat-empty-title" }, mode === "agent" ? "Agent" : mode === "plan" ? "Plan" : "Ask"),
+    h("div", { class: "muted" }, mode === "agent" ? "Reads, edits and runs code in your workspace. You review every change."
+      : mode === "plan" ? "Researches your code and drafts a step-by-step plan. Refine it by chatting, then click Build."
+      : "Answers questions about your code without changing anything."),
+    h("div", { class: "chat-tips" }, ...tips.map((t) => h("button", { class: "chat-tip", onclick: () => { inputEl.value = t; inputEl.focus(); autosize(); } }, t))),
+    h("div", { class: "muted small" }, "@ to attach files · Shift+Tab switches mode · Ctrl+K edits inline"));
+}
+
+function userEl(m: UIMsg) {
+  const cpFiles = m.id ? cps[m.id] ?? [] : [];
+  // A leaked nudge must never offer Edit & resend — resending the internal
+  // continue-prompt is how it ended up in the composer (and then in the queue).
+  if (m.nudge) {
+    return h("div", { class: "nudge" }, icon("arrow-right"), " Nudged to continue the task list");
+  }
+  return h("div", { class: "msg user" },
+    h("div", { class: "msg-avatar" }, icon("account")),
+    h("div", { class: "msg-main" },
+      h("div", { class: "msg-who" }, "You"),
+      m.ctx?.length ? h("div", { class: "msg-ctx" }, ...m.ctx.map((c) => chipEl(c, null))) : null,
+      h("div", { class: "msg-text" }, m.display ?? m.content ?? "")),
+    h("div", { class: "msg-actions" },
+      cpFiles.length ? iconButton("discard", `Restore workspace to before this message (${cpFiles.length} file${cpFiles.length > 1 ? "s" : ""} changed)`, () => void restoreCheckpoint(m)) : null,
+      iconButton("edit", "Edit & resend", () => editUserMessage(m))));
+}
+
+/** Rolls the workspace (and the chat) back to just before a user message. */
+async function restoreCheckpoint(m: UIMsg) {
+  if (running || !m.id) return;
+  await ensureCheckpoints();
+  const plan = await planRestore(cps, m.id);
+  if (!plan.files.length) return toast("Nothing to restore for this message.", "info");
+  const rel = (p: string) => (state.root ? relative(state.root, p) : p);
+  const lines = plan.files.map((f) => `• ${rel(f.path)}${f.original === null ? " (created — will be deleted)" : ""}${plan.userEdited.includes(f.path) ? " ⚠ edited by you since" : ""}`).join("\n");
+  const body = `The agent will revert:\n${lines}\n\nChat messages after this point are also removed. Note: changes made via terminal commands (builds, git, generators) are not captured and cannot be undone.`;
+  if (!(await confirmBox(body, "Restore", true))) return;
+  for (const f of plan.files) {
+    try {
+      if (f.original === null) {
+        if (await fs.exists(f.path)) await fs.remove(f.path);
+        handlePathMoved(f.path, null);
+      } else await setFileContent(f.path, f.original);
+    } catch (err) {
+      toast(`Could not revert ${basename(f.path)}: ${err}`, "error");
+    }
+    changes.delete(k(f.path));
+  }
+  const idx = chat.messages.indexOf(m);
+  if (idx >= 0) chat.messages = chat.messages.slice(0, idx);
+  const ids = new Set(chat.messages.filter((x) => x.id).map((x) => x.id!));
+  for (const id of Object.keys(cps)) if (!ids.has(id)) delete cps[id];
+  persistCheckpoints();
+  renderChanges();
+  render();
+  toast(`Restored ${plan.files.length} file${plan.files.length > 1 ? "s" : ""}.`, "success");
+}
+
+// Read-only "exploration" steps are folded together with thinking into one collapsible line.
+const EXPLORE_TOOLS = new Set(["list_dir", "read_file", "search_files", "find_files", "open_preview", "preview_console", "get_problems", "codebase_search", "web_search", "web_fetch"]);
+// File edits fold into their own group ("Edited 3 files") so chat isn't spammed by per-file cards.
+const EDIT_TOOLS = new Set(["edit_file", "write_file", "delete_file"]);
+
+type ProcItem =
+  | { kind: "think"; key: string; m: UIMsg; active: boolean }
+  | { kind: "tool"; key: string; t: ToolCall; result?: UIMsg; active: boolean };
+
+const msgIds = new WeakMap<object, string>();
+const msgKey = (m: object) => {
+  let id = msgIds.get(m);
+  if (!id) msgIds.set(m, (id = crypto.randomUUID().slice(0, 8)));
+  return id;
+};
+
+function subsOf(turn: UIMsg[]): Record<string, UIMsg[]> {
+  const out: Record<string, UIMsg[]> = {};
+  for (const m of turn) if (m.subs) Object.assign(out, m.subs);
+  return out;
+}
+
+function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg, subs: Record<string, UIMsg[]>) {
+  // Avatar + label + inner column keep turns visually distinct from user turns.
+  const main = h("div", { class: "msg-main" },
+    h("div", { class: "msg-who ai" }, "Agent"));
+  const el = h("div", { class: "msg assistant" },
+    h("div", { class: "msg-avatar ai" }, icon("sparkle")),
+    main);
+  let group: ProcItem[] = [];
+  const flush = () => {
+    if (group.length) main.append(processGroup(group, subs));
+    group = [];
+  };
+  for (const m of msgs) {
+    const live = !!running && m === last;
+    // Continuations are request-time flags now; show a muted marker when the
+    // model was re-prompted after this step (kept for chats saved by older versions).
+    if (m.nudge) {
+      main.append(h("div", { class: "nudge" }, icon("arrow-right"), " Auto-continued"));
+      continue;
+    }
+    if (m.stall && m !== last) {
+      main.append(h("div", { class: "nudge" }, icon("arrow-right"), " Auto-continued"));
+    }
+    if (m.reasoning) group.push({ kind: "think", key: "think:" + msgKey(m), m, active: live && m.thinkMs === undefined });
+    if (m.content) {
+      flush();
+      const body = h("div", { class: "md" });
+      body.innerHTML = md.parse(m.content) as string;
+      if (!live) colorize(body);
+      main.append(body);
+    }
+    for (const t of m.tool_calls ?? []) {
+      const result = results.get(t.id);
+      if (EXPLORE_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running });
+      else if (EDIT_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running });
+      else {
+        flush();
+        main.append(toolCard(t, result, live, subs));
+      }
+    }
+    if (m.error) {
+      flush();
+      main.append(h("div", { class: "msg-error" }, icon("error"), h("span", null, m.error),
+        h("button", { class: "btn small", onclick: () => retry(m) }, "Retry"),
+        /free tier|credits/i.test(m.error) ? h("button", { class: "btn small", onclick: () => selectModel() }, "Switch model") : null));
+    }
+  }
+  flush();
+  // Stalled with rounds exhausted: offer a manual Continue (rare now — the budget
+  // auto-extends; this catches "stopped with no more tool calls" at the ceiling).
+  if (!running && msgs.includes(last) && midWork(msgs) && !chat.queue?.length) {
+    main.append(h("div", { class: "continue-bar" },
+      icon("arrow-right"),
+      h("span", null, "The agent stopped mid-task"),
+      h("button", { class: "btn small", onclick: () => void manualContinue() }, icon("play"), " Continue")));
+  }
+  const cost = msgs.reduce((s, m) => s + (m.cost ?? 0), 0);
+  if (cost && !(running && msgs.includes(last))) main.append(h("div", { class: "msg-cost", title: "Cost of this response" }, formatCost(cost)));
+  return el;
+}
+
+/** Token estimate of the last system prompt (cached so the meter can include it cheaply). */
+let sysForMeter = "";
+
+/** Manual continuation: flags the last tool-call step; the continue-prompt is
+ *  injected at request time, never stored as a message. Used when the agent
+ *  stops with no more tool calls despite the auto-extending budget. */
+async function manualContinue() {
+  if (running) return;
+  const lastAssistant = [...chat.messages].reverse().find((m) => m.role === "assistant");
+  if (lastAssistant) lastAssistant.stall = "midwork";
+  await runAgent();
+}
+
+function formatDuration(ms: number) {
+  const s = Math.max(1, Math.round(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+function toolArgs(t: ToolCall): any {
+  try { return JSON.parse(t.function.arguments || "{}"); } catch { return {}; }
+}
+
+function activeLabel(it: ProcItem): string {
+  if (it.kind === "think") return "Thinking";
+  const a = toolArgs(it.t);
+  const short = (s: unknown) => { const v = String(s ?? ""); return v.length > 50 ? "…" + v.slice(-49) : v; };
+  switch (it.t.function.name) {
+    case "list_dir": return `Listing ${short(a.path || ".")}`;
+    case "read_file": return a.path ? `Reading ${short(a.path)}` : "Reading";
+    case "search_files": return a.query ? `Searching ${short(a.query)}` : "Searching";
+    case "find_files": return a.pattern ? `Finding ${short(a.pattern)}` : "Finding files";
+    case "open_preview": return "Opening preview";
+    case "web_search": return `Searching the web for “${short(a.query)}”`;
+    case "web_fetch": return `Fetching ${short((a.url ?? "").replace(/^https?:\/\//, ""))}`;
+    case "edit_file": return a.path ? `Editing ${short(a.path)}` : "Editing";
+    case "write_file": return a.path ? `Writing ${short(a.path)}` : "Writing";
+    case "delete_file": return a.path ? `Deleting ${short(a.path)}` : "Deleting";
+    default: return "Checking preview";
+  }
+}
+
+function processSummary(items: ProcItem[]): string {
+  const parts: string[] = [];
+  const thinks = items.filter((i): i is Extract<ProcItem, { kind: "think" }> => i.kind === "think");
+  if (thinks.length) {
+    const ms = thinks.reduce((s, i) => s + (i.m.thinkMs ?? 0), 0);
+    parts.push(ms ? `Thought for ${formatDuration(ms)}` : "Thought");
+  }
+  const count = (names: string[]) => items.filter((i) => i.kind === "tool" && names.includes(i.t.function.name)).length;
+  const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+  const files = count(["read_file"]), searches = count(["search_files", "find_files"]), dirs = count(["list_dir"]), previews = count(["open_preview", "preview_console"]);
+  const explored = [files && plural(files, "file"), searches && plural(searches, "search", "searches"), dirs && plural(dirs, "folder")].filter(Boolean);
+  if (explored.length) parts.push((parts.length ? "explored " : "Explored ") + explored.join(", "));
+  if (previews) parts.push((parts.length ? "checked " : "Checked ") + "the preview");
+  const web = count(["web_search"]), fetches = count(["web_fetch"]);
+  if (web || fetches) {
+    const bits = [web && plural(web, "web search"), fetches && plural(fetches, "page", "pages")].filter(Boolean);
+    parts.push((parts.length ? "" : "Searched ") + bits.join(", "));
+  }
+  const edits = items.filter((i): i is Extract<ProcItem, { kind: "tool" }> => i.kind === "tool" && EDIT_TOOLS.has(i.t.function.name));
+  if (edits.length) {
+    const paths = new Set<string>();
+    for (const e of edits) { const p = toolArgs(e.t).path; if (p) paths.add(String(p).split(/[\\/]/).pop()!); }
+    const created = edits.filter((i) => i.t.function.name === "write_file" && !(i.result?.content ?? "").startsWith("Overwrote")).length;
+    const deleted = edits.filter((i) => i.t.function.name === "delete_file").length;
+    const label = created && !deleted ? `Created ${created} file${created > 1 ? "s" : ""}` : deleted && !created ? `Deleted ${deleted} file${deleted > 1 ? "s" : ""}` : `Edited ${edits.length} file${edits.length > 1 ? "s" : ""}`;
+    parts.push(label + (paths.size && paths.size <= 3 ? ` (${[...paths].join(", ")})` : ""));
+  }
+  return parts.join(", ");
+}
+
+/** Whether any edit in the group changed files the review bar still tracks (→ show the Review hint). */
+function firstReviewedEdit(items: ProcItem[]): Extract<ProcItem, { kind: "tool" }> | undefined {
+  return items.find((i): i is Extract<ProcItem, { kind: "tool" }> => i.kind === "tool" && EDIT_TOOLS.has(i.t.function.name) && changes.has(toolPathKey(i.t)));
+}
+
+function processGroup(items: ProcItem[], subs?: Record<string, UIMsg[]>) {
+  const key = "grp:" + items[0].key;
+  const isOpen = expanded.has(key);
+  const active = items.find((i) => i.active);
+  const failed = items.some((i) => i.kind === "tool" && i.result && /^(Error|The user declined|Cancelled)/.test(i.result.content ?? ""));
+  const reviewable = firstReviewedEdit(items);
+  const head = h("div", { class: "proc-head", onclick: () => { isOpen ? expanded.delete(key) : expanded.add(key); render(); } },
+    active ? icon("loading", "codicon-modifier-spin") : icon(isOpen ? "chevron-down" : "chevron-right"),
+    h("span", { class: `proc-label${active ? " active" : ""}` }, active ? activeLabel(active) + "…" : processSummary(items)),
+    failed && !active ? icon("warning", "err") : null,
+    reviewable ? h("button", { class: "btn small", onclick: (e: MouseEvent) => { e.stopPropagation(); const c = changes.get(toolPathKey(reviewable.t)); if (c) void reviewChange(c); } }, icon("diff"), " Review") : null);
+  const box = h("div", { class: "proc" }, head);
+  const thinking = active?.kind === "think" ? active.m.reasoning ?? "" : "";
+  if (thinking && !isOpen) {
+    const tail = thinking.replace(/\s+/g, " ").trim();
+    box.append(h("div", { class: "proc-peek" }, tail.length > 240 ? "…" + tail.slice(-240) : tail));
+  }
+  if (isOpen) {
+    box.append(h("div", { class: "proc-body" }, ...items.map((i) => i.kind === "think"
+      ? h("div", { class: "proc-think" }, i.m.reasoning ?? "")
+      : toolCard(i.t, i.result, !!running, subs))));
+  }
+  return box;
+}
+
+function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: Record<string, UIMsg[]>) {
+  let a: any = {};
+  try { a = JSON.parse(t.function.arguments || "{}"); } catch { /* still streaming */ }
+  const name = t.function.name;
+  if (name === "propose_plan") return planCard(t, a, !!result);
+  if (name === "todo_write") return todoCard(t, a);
+  if (name === SPAWN_TOOL) return subagentCard(t, a, result, subs);
+  const out = result?.content ?? "";
+  const failed = out.startsWith("Error") || out.startsWith("The user declined") || out.startsWith("Cancelled");
+  const awaiting = pendingApproval?.id === t.id;
+  const status = result ? (failed ? "error" : "done") : awaiting ? "approval" : live || running ? "running" : "cancelled";
+  const path = a.path ? String(a.path) : "";
+  let ic = "tools", label: (Node | string)[] = [name];
+  const code = (s: string) => h("code", null, s);
+  switch (name) {
+    case "list_dir": ic = "folder"; label = ["Listed ", code(path || ".")]; break;
+    case "read_file": ic = "file"; label = ["Read ", code(path), a.start_line ? ` (${a.start_line}-${a.end_line ?? ""})` : ""]; break;
+    case "search_files": ic = "search"; label = ["Searched ", code(String(a.query ?? "")), result && !failed ? ` · ${out === "No matches." ? 0 : out.split("\n").length} results` : ""]; break;
+    case "find_files": ic = "search"; label = ["Found files matching ", code(String(a.pattern ?? ""))]; break;
+    case "edit_file": {
+      ic = "edit";
+      const plus = String(a.new_string ?? "").split("\n").length, minus = String(a.old_string ?? "").split("\n").length;
+      label = ["Edited ", code(path), " ", h("span", { class: "add" }, `+${plus}`), " ", h("span", { class: "del" }, `-${minus}`)];
+      break;
+    }
+    case "write_file": ic = "new-file"; label = [out.startsWith("Overwrote") ? "Rewrote " : "Created ", code(path), " ", h("span", { class: "add" }, `+${String(a.content ?? "").split("\n").length}`)]; break;
+    case "delete_file": ic = "trash"; label = ["Deleted ", code(path)]; break;
+    case "run_command": ic = "terminal"; label = ["Ran ", code(String(a.command ?? "").slice(0, 120))]; break;
+    case "open_preview": ic = "globe"; label = ["Opened preview of ", code(String(a.target ?? ""))]; break;
+    case "web_search": ic = "globe"; label = ["Searched the web for ", code(String(a.query ?? "").slice(0, 60)), result && !failed ? ` · ${out === "No results." ? 0 : out.split("\n\n").length} results` : ""]; break;
+    case "web_fetch": ic = "globe"; {
+      const title = out.match(/^# (.+)$/m)?.[1] ?? "";
+      label = ["Fetched ", code(String(a.url ?? "").replace(/^https?:\/\//, "").slice(0, 60)), title ? ` — ${title.slice(0, 40)}` : ""];
+      break;
+    }
+    case "preview_console": {
+      ic = "debug-console";
+      const errs = out.match(/(\d+) error\(s\)/)?.[1];
+      label = [a.reload ? "Reloaded preview and read console" : "Read preview console", errs !== undefined ? ` · ${errs} error${errs === "1" ? "" : "s"}` : ""];
+      break;
+    }
+  }
+  const isOpen = expanded.has(t.id);
+  const change = path && state.root ? changes.get(k(resolveInRoot(state.root, path) ?? "")) : undefined;
+  // Category class for the colored left border: what the card did, at a glance.
+  const cat = failed ? "error"
+    : EDIT_TOOLS.has(name) ? "edits"
+    : name === "run_command" ? "command"
+    : name === "open_preview" || name === "preview_console" || name === "web_search" || name === "web_fetch" ? "preview"
+    : "";
+  const card = h("div", { class: `tool-card ${status} ${cat}` },
+    h("div", { class: "tool-head", onclick: () => { isOpen ? expanded.delete(t.id) : expanded.add(t.id); render(); } },
+      icon(ic, "tool-icon"), h("span", { class: "tool-label" }, ...label), h("span", { class: "spacer" }),
+      change && ["edit_file", "write_file", "delete_file"].includes(name) ? h("button", { class: "btn small", onclick: (e: MouseEvent) => { e.stopPropagation(); void reviewChange(change); } }, icon("diff"), " Review") : null,
+      status === "running" ? icon("loading", "codicon-modifier-spin") : status === "error" ? icon("error", "err") : status === "done" ? icon("check", "ok") : status === "cancelled" ? icon("circle-slash") : null,
+      icon(isOpen ? "chevron-down" : "chevron-right")),
+  );
+  if (awaiting) {
+    card.append(h("div", { class: "approval" },
+      h("pre", { class: "approval-cmd" }, "> " + String(a.command ?? "")),
+      h("div", { class: "approval-actions" },
+        h("button", { class: "btn small", onclick: () => pendingApproval?.resolve(false) }, "Skip"),
+        h("button", { class: "btn small", title: `Allow "${allowLabel(String(a.command ?? ""))}" in this workspace without asking`, onclick: () => pendingApproval?.resolve({ ok: true, always: true }) }, icon("pass"), " Always allow this"),
+        h("button", { class: "btn small primary", onclick: () => pendingApproval?.resolve(true) }, icon("play"), " Run"))));
+  }
+  if (isOpen) {
+    const detail = name === "edit_file"
+      ? `--- old\n${a.old_string ?? ""}\n+++ new\n${a.new_string ?? ""}`
+      : name === "write_file" ? String(a.content ?? "") : out;
+    card.append(h("pre", { class: "tool-body" }, cap(detail || "(no output yet)", 8000)));
+  }
+  return card;
+}
+
+/** Card for a spawn_agent call: live status while streaming, click to see the sub-agent's transcript. */
+function subagentCard(t: ToolCall, a: any, result: UIMsg | undefined, subs?: Record<string, UIMsg[]>) {
+  const description = String(a.description ?? "Subagent");
+  const kind = a.kind === "general" ? "general" : "explore";
+  const msgs = subs?.[t.id];
+  const out = result?.content ?? "";
+  const failed = out.startsWith("Error") || out.startsWith("Cancelled");
+  const steps = msgs?.filter((m) => m.role !== "tool").length ?? 0;
+  const cost = msgs?.reduce((s, m) => s + (m.cost ?? 0), 0) ?? 0;
+  const active = !result && !!running;
+  const isOpen = expanded.has(t.id);
+  const summary = result
+    ? `${failed ? "Failed · " : ""}${steps} step${steps === 1 ? "" : "s"}${cost ? " · " + formatCost(cost) : ""}`
+    : kind === "explore" ? "Researching" : "Working";
+  const card = h("div", { class: `tool-card ${result ? (failed ? "error" : "done") : "running"} ${failed ? "error" : "preview"}` },
+    h("div", { class: "tool-head", onclick: () => { isOpen ? expanded.delete(t.id) : expanded.add(t.id); render(); } },
+      icon("hubot", "tool-icon"),
+      h("span", { class: "tool-label" }, `Subagent: ${description} `, h("span", { class: "muted" }, `(${kind}) · ${summary}`)),
+      h("span", { class: "spacer" }),
+      active ? icon("loading", "codicon-modifier-spin") : failed ? icon("error", "err") : result ? icon("check", "ok") : icon("circle-slash"),
+      icon(isOpen ? "chevron-down" : "chevron-right")));
+  if (isOpen && msgs) {
+    const body = h("div", { class: "sub-body" });
+    for (const m of msgs) {
+      if (m.role === "user") continue;
+      if (m.role === "assistant" && m.reasoning) body.append(h("div", { class: "proc-think" }, m.reasoning));
+      if (m.role === "assistant" && m.content) {
+        const el = h("div", { class: "md" });
+        el.innerHTML = md.parse(m.content) as string;
+        body.append(el);
+      }
+      for (const tc of m.tool_calls ?? []) body.append(toolCard(tc, undefined, !m.role ? true : false));
+    }
+    card.append(body);
+  } else if (isOpen) {
+    card.append(h("pre", { class: "tool-body" }, cap(out || "(still running)", 8000)));
+  }
+  return card;
+}
+
+// ---------------- Plan mode ----------------
+
+function setMode(m: Mode) {
+  mode = m;
+  modeSel.value = m;
+  store.set("chat:mode", m);
+  renderModelOptions();
+  render();
+  bus.emit("chat-mode");
+}
+
+/** Id of the most recent call to `name` in this chat (older plans/checklists render as superseded). */
+function latestCallId(name: string): string | undefined {
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    const calls = chat.messages[i].tool_calls ?? [];
+    for (let j = calls.length - 1; j >= 0; j--) if (calls[j].function.name === name) return calls[j].id;
+  }
+}
+
+/** Best-effort read of a string field from tool-call JSON that is still streaming in. */
+function partialField(json: string, field: string): string {
+  const m = json.match(new RegExp(`"${field}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`));
+  if (!m) return "";
+  const raw = m[1].replace(/\\u[0-9a-fA-F]{0,3}$/, "").replace(/\\$/, "");
+  try {
+    return JSON.parse(`"${raw}"`);
+  } catch {
+    return raw;
+  }
+}
+
+function planVersion(t: ToolCall): number {
+  let n = 0;
+  for (const m of chat.messages) for (const tc of m.tool_calls ?? []) {
+    if (tc.function.name === "propose_plan") n++;
+    if (tc === t) return n;
+  }
+  return n;
+}
+
+// The full plan lives in an editor tab; the chat shows a compact card that links to it.
+const PLAN_TAB = "plan-view";
+const autoOpened = new Set<string>();
+const builtPlans = new Set<string>();
+let planTab: {
+  callId: string;
+  el: HTMLElement;
+  barEl: HTMLElement;
+  progressEl: HTMLElement;
+  docEl: HTMLElement;
+  editHost: HTMLElement;
+  editor: monaco.editor.IStandaloneCodeEditor | null;
+  docKey: string;
+} | null = null;
+
+function planCalls(): ToolCall[] {
+  return chat.messages.flatMap((m) => (m.tool_calls ?? []).filter((t) => t.function.name === "propose_plan"));
+}
+
+function planArgs(t: ToolCall): { title: string; plan: string } {
+  let a: any = {};
+  try { a = JSON.parse(t.function.arguments || "{}"); } catch { /* still streaming */ }
+  return {
+    title: String(a.title ?? partialField(t.function.arguments, "title")) || "Plan",
+    plan: String(a.plan ?? partialField(t.function.arguments, "plan")),
+  };
+}
+
+function planDone(t: ToolCall) {
+  return chat.messages.some((m) => m.role === "tool" && m.tool_call_id === t.id);
+}
+
+/** First prose paragraph of the plan, for the compact chat card. */
+function planSummary(plan: string) {
+  const text = plan.split(/\n\s*\n|\n(?=#|\*\*)/)
+    .map((p) => p.trim().replace(/[*_`#>]/g, "").replace(/\s+/g, " "))
+    // Skip headings, list items and short bold labels like "Overview".
+    .find((p) => p.length > 40 && !/^[-*\d]/.test(p)) ?? "";
+  return text.length > 220 ? text.slice(0, 220) + "…" : text;
+}
+
+function planCard(t: ToolCall, _a: any, done: boolean) {
+  const { title, plan } = planArgs(t);
+  const latest = latestCallId("propose_plan") === t.id;
+  // Open the plan tab as soon as a new plan starts streaming in.
+  if (latest && !done && running && !autoOpened.has(t.id)) {
+    autoOpened.add(t.id);
+    queueMicrotask(() => void openPlanTab(t.id));
+  }
+  const steps = (plan.match(/^\s*[-*] \[[ xX]\]/gm) ?? []).length;
+  return h("div", { class: `plan-card compact ${latest ? "" : "superseded"}` },
+    h("div", { class: "plan-head", onclick: () => openPlanTab(t.id) },
+      icon("checklist"), h("span", { class: "plan-title" }, title),
+      h("span", { class: "plan-version" }, `v${planVersion(t)}${latest ? "" : " · superseded"}`),
+      h("span", { class: "spacer" }),
+      !done ? icon("loading", "codicon-modifier-spin") : null),
+    latest ? h("div", { class: "plan-summary" }, done ? planSummary(plan) || "Plan ready." : "Drafting the plan…",
+      done && steps ? h("span", { class: "muted" }, ` · ${steps} steps`) : null) : null,
+    latest && done ? h("div", { class: "plan-actions" },
+      buildModelSel(),
+      h("button", { class: "btn small primary", disabled: !!running, onclick: () => buildPlan(title, plan, t.id) }, icon("play"), " Build"),
+      h("button", { class: "btn small", onclick: () => openPlanTab(t.id) }, icon("go-to-file"), " Open plan"),
+      h("span", { class: "spacer" }),
+      h("span", { class: "muted small" }, "Reply to revise it")) : null);
+}
+
+// The model used when building a plan ("" = the Agent-mode model).
+const buildModelKey = () => `chat:buildModel:${state.root ? k(state.root) : "_"}`;
+function buildModel(): string {
+  return store.get<string>(buildModelKey(), "") || modelFor("agent");
+}
+function setBuildModel(id: string) {
+  store.set(buildModelKey(), id === modelFor("agent") ? "" : id);
+}
+
+/** Small model dropdown shown next to the Build buttons (chat card + plan tab). */
+function buildModelSel(): HTMLSelectElement {
+  const current = buildModel();
+  const sel = h("select", { class: "select build-model", title: "Model used to build this plan", disabled: !!running });
+  const models = [...new Set([modelFor("agent"), current, ...state.settings["ai.models"]])];
+  for (const m of models) {
+    const info = modelInfo(m);
+    sel.append(h("option", { value: m, selected: m === current }, shortName(m) + (info && !info.tags.includes("tool-use") ? " ⚠" : "")));
+  }
+  sel.append(h("option", { value: "__more" }, "Browse all models…"));
+  sel.addEventListener("change", async () => {
+    if (sel.value === "__more") {
+      sel.value = current;
+      await showModelPicker("agent", () => render());
+    } else {
+      setBuildModel(sel.value);
+      renderPlanTab();
+    }
+    if (planTab) renderPlanTab();
+  });
+  return sel;
+}
+
+async function openPlanTab(callId: string) {
+  if (!planTab) {
+    const barEl = h("div", { class: "plan-bar" });
+    const progressEl = h("div", { class: "plan-progress hidden" });
+    const docEl = h("div", { class: "md plan-doc" });
+    const editHost = h("div", { class: "plan-edit-host hidden" });
+    const el = h("div", { class: "plan-view" }, barEl, h("div", { class: "plan-scroll" }, progressEl, docEl), editHost);
+    planTab = { callId, el, barEl, progressEl, docEl, editHost, editor: null, docKey: "" };
+  }
+  if (planTab.callId !== callId) stopPlanEdit();
+  planTab.callId = callId;
+  planTab.docKey = "";
+  renderPlanTab();
+  const call = planCalls().find((t) => t.id === callId);
+  await openCustomTab({
+    id: PLAN_TAB,
+    title: `Plan: ${call ? planArgs(call).title : "Plan"}`,
+    icon: "checklist",
+    el: planTab.el,
+    onClose: () => { stopPlanEdit(); planTab = null; },
+  });
+}
+
+function stopPlanEdit() {
+  if (!planTab?.editor) return;
+  planTab.editor.getModel()?.dispose();
+  planTab.editor.dispose();
+  planTab.editor = null;
+  planTab.editHost.classList.add("hidden");
+  clear(planTab.editHost);
+}
+
+function startPlanEdit(t: ToolCall) {
+  if (!planTab || planTab.editor) return;
+  const { plan } = planArgs(t);
+  planTab.editHost.classList.remove("hidden");
+  planTab.editor = monaco.editor.create(planTab.editHost, {
+    model: monaco.editor.createModel(plan, "markdown"),
+    wordWrap: "on",
+    minimap: { enabled: false },
+    automaticLayout: true,
+    fontSize: state.settings.fontSize,
+    fontFamily: state.settings.fontFamily,
+    lineNumbers: "off",
+    padding: { top: 16, bottom: 16 },
+    scrollBeyondLastLine: false,
+  });
+  planTab.editor.focus();
+  renderPlanTab();
+}
+
+function savePlanEdit(t: ToolCall) {
+  if (!planTab?.editor) return;
+  let a: any = {};
+  try { a = JSON.parse(t.function.arguments || "{}"); } catch { /* keep defaults */ }
+  t.function.arguments = JSON.stringify({ ...a, plan: planTab.editor.getValue() });
+  stopPlanEdit();
+  saveChats();
+  planTab.docKey = "";
+  render();
+}
+
+function renderPlanTab() {
+  if (!planTab) return;
+  const calls = planCalls();
+  const t = calls.find((c) => c.id === planTab!.callId);
+  clear(planTab.barEl);
+  if (!t) {
+    stopPlanEdit();
+    planTab.progressEl.classList.add("hidden");
+    planTab.docEl.innerHTML = `<p class="muted">This plan isn't part of the current chat anymore. Open the chat it came from (history) to see it again.</p>`;
+    planTab.docKey = "missing";
+    return;
+  }
+  const { title, plan } = planArgs(t);
+  const done = planDone(t);
+  const latest = calls[calls.length - 1] === t;
+  const editing = !!planTab.editor;
+  const built = builtPlans.has(t.id);
+  setCustomTabTitle(PLAN_TAB, `Plan: ${title}`);
+
+  const versionSel = h("select", { class: "select", title: "Plan version" },
+    ...calls.map((c, i) => h("option", { value: c.id, selected: c === t }, `v${i + 1}${i === calls.length - 1 ? " (latest)" : ""}`)));
+  versionSel.addEventListener("change", () => void openPlanTab(versionSel.value));
+  const status = !done ? ["loading", "Drafting…", "codicon-modifier-spin"] : built && running ? ["loading", "Building…", "codicon-modifier-spin"] : built ? ["pass", "Built", ""] : ["circle-large-outline", "Ready to build", ""];
+
+  planTab.barEl.append(
+    icon("checklist", "plan-bar-icon"),
+    h("span", { class: "plan-bar-title", title }, title),
+    versionSel,
+    h("span", { class: `plan-status ${built && !running ? "built" : ""}` }, icon(status[0], status[2]), " ", status[1]),
+    h("span", { class: "spacer" }),
+    ...(editing
+      ? [h("button", { class: "btn small", onclick: () => { stopPlanEdit(); renderPlanTab(); } }, "Cancel"),
+         h("button", { class: "btn small primary", onclick: () => savePlanEdit(t) }, icon("check"), " Save changes")]
+      : [h("button", { class: "btn small", disabled: !done || !!running, title: "Edit the plan markdown", onclick: () => startPlanEdit(t) }, icon("edit"), " Edit"),
+         h("button", { class: "btn small", disabled: !done || !!running || !latest, title: latest ? "Discard and draft a new plan" : "Only the latest plan can be regenerated", onclick: () => regeneratePlan(t) }, icon("refresh"), " Regenerate"),
+         iconButton("save", "Save as .kodu/plans/*.md", () => savePlanFile(title, plan)),
+         iconButton("copy", "Copy plan", () => { void navigator.clipboard.writeText(`# ${title}\n\n${plan}`); toast("Plan copied", "success", 1500); }),
+         buildModelSel(),
+         h("button", { class: "btn primary plan-build", disabled: !done || !!running, title: "Switch to Agent mode and implement this plan", onclick: () => buildPlan(title, plan, t.id) }, icon("play"), built ? " Build again" : " Build")]),
+  );
+
+  // Live task progress while (and after) this plan is built.
+  const todoCall = built ? latestCallId("todo_write") : undefined;
+  const todoT = todoCall ? chat.messages.flatMap((m) => m.tool_calls ?? []).find((c) => c.id === todoCall) : undefined;
+  let todos: { content: string; status: string }[] = [];
+  try { todos = todoT ? JSON.parse(todoT.function.arguments).todos ?? [] : []; } catch { /* streaming */ }
+  planTab.progressEl.classList.toggle("hidden", !todos.length);
+  if (todos.length) planTab.progressEl.replaceChildren(todoList(todos));
+
+  planTab.docEl.classList.toggle("hidden", editing);
+  const key = `${t.id}|${plan.length}|${done}`;
+  if (!editing && key !== planTab.docKey) {
+    const scroller = planTab.docEl.parentElement!;
+    const following = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+    const justFinished = done && planTab.docKey.startsWith(`${t.id}|`) && planTab.docKey.endsWith("|false");
+    planTab.docKey = key;
+    // Models often use bold lines ("**Overview**") as section titles; show them as headings.
+    const doc = plan.replace(/^\*\*([^*\n]{2,60}?):?\*\*:?\s*$/gm, "## $1");
+    planTab.docEl.innerHTML = md.parse(`# ${title}\n\n${doc || "_Drafting the plan…_"}`) as string;
+    if (done) colorize(planTab.docEl);
+    // Follow the text while it streams in; jump back to the top once the plan is complete.
+    if (justFinished) scroller.scrollTop = 0;
+    else if (!done && following) scroller.scrollTop = scroller.scrollHeight;
+  }
+}
+
+function todoCard(t: ToolCall, a: any) {
+  const todos: { content: string; status: string }[] = Array.isArray(a.todos) ? a.todos : [];
+  const doneCount = todos.filter((x) => x.status === "completed").length;
+  if (!todos.length) {
+    return h("div", { class: "tool-card running" }, h("div", { class: "tool-head" }, icon("checklist", "tool-icon"),
+      h("span", { class: "tool-label" }, "Writing task list…"), h("span", { class: "spacer" }), icon("loading", "codicon-modifier-spin")));
+  }
+  if (latestCallId("todo_write") !== t.id) {
+    return h("div", { class: "tool-card done" }, h("div", { class: "tool-head" }, icon("checklist", "tool-icon"),
+      h("span", { class: "tool-label" }, `Updated tasks · ${doneCount}/${todos.length}`)));
+  }
+  return todoList(todos);
+}
+
+function todoList(todos: { content: string; status: string }[]) {
+  const doneCount = todos.filter((x) => x.status === "completed").length;
+  return h("div", { class: "todo-card" },
+    h("div", { class: "todo-head" }, icon("checklist"), h("span", null, "Tasks"), h("span", { class: "spacer" }),
+      h("span", { class: "muted small" }, `${doneCount}/${todos.length}`)),
+    h("div", { class: "todo-progress" }, h("div", { class: "todo-bar", style: `width:${todos.length ? (doneCount / todos.length) * 100 : 0}%` })),
+    ...todos.map((x) => h("div", { class: `todo-item ${x.status}` },
+      icon(x.status === "completed" ? "pass-filled" : x.status === "in_progress" ? "loading" : "circle-large-outline", x.status === "in_progress" && running ? "codicon-modifier-spin" : ""),
+      h("span", null, x.content))));
+}
+
+/** Cheap UI-only heuristic (no API call): should the manual Continue bar show? */
+function midWork(msgs: UIMsg[]): boolean {
+  if (pendingApproval) return false;
+  const lastAssistant = [...msgs].reverse().find((m) => m.role === "assistant");
+  if (!lastAssistant) return false;
+  if (lastAssistant.tool_calls?.some((c) => c.function.name === "propose_plan")) return false;
+  const text = (lastAssistant.content ?? "").trim();
+  if (!text) return false; // stopped with no text and no calls: error path, not a stall
+  if (/^(done|complete[d]?|all (tasks|checks) (pass|are done)|finished|that'?s (it|all))\b/i.test(text) && text.length < 120) return false;
+  if (/\?\s*$/.test(text)) return false;
+  return true;
+}
+
+async function buildPlan(title: string, plan: string, callId?: string) {
+  if (running) return;
+  const model = buildModel();
+  const info = modelInfo(model);
+  if (info && !info.tags.includes("tool-use")
+    && !(await confirmBox(`${shortName(model)} doesn't advertise tool use, so the build may fail. Build with it anyway?`, "Build anyway", true))) return;
+  if (callId) builtPlans.add(callId);
+  bus.emit("toggle-chat", true);
+  setMode("agent");
+  const content = `The user approved this plan. Implement it now, step by step. Start by calling todo_write with the plan's steps, keep it updated as you go, and verify your work where you can.\n\n<plan title="${title.replace(/"/g, "'")}">\n${plan}\n</plan>`;
+  chat.messages.push({ role: "user", content, display: `Build plan: ${title} (with ${shortName(model)})` });
+  await runAgent(model);
+}
+
+async function regeneratePlan(t: ToolCall) {
+  if (running) return;
+  let userIdx = chat.messages.findIndex((m) => m.tool_calls?.includes(t));
+  while (userIdx >= 0 && chat.messages[userIdx].role !== "user") userIdx--;
+  if (userIdx < 0) return;
+  chat.messages = chat.messages.slice(0, userIdx + 1);
+  setMode("plan");
+  await runAgent();
+}
+
+async function savePlanFile(title: string, plan: string) {
+  if (!state.root) return;
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "plan";
+  const path = join(state.root, ".kodu", "plans", `${slug}.md`);
+  await fs.writeFile(path, `# ${title}\n\n${plan}\n`);
+  await openFile(path);
+  toast(`Saved to .kodu/plans/${slug}.md`, "success", 2500);
+}
+
+function colorize(el: HTMLElement) {
+  el.querySelectorAll<HTMLElement>("pre code[data-lang]").forEach((c) => {
+    const lang = LANG_ALIAS[c.dataset.lang!.toLowerCase()] ?? c.dataset.lang!.toLowerCase();
+    if (!lang || !monaco.languages.getLanguages().some((l) => l.id === lang)) return;
+    void monaco.editor.colorize(c.textContent ?? "", lang, {}).then((html) => { c.innerHTML = html; });
+  });
+}
+
+function onMessagesClick(e: MouseEvent) {
+  const target = e.target as HTMLElement;
+  const btn = target.closest<HTMLElement>(".code-btn");
+  if (btn) {
+    const codeText = btn.closest(".code-block")?.querySelector("code")?.textContent ?? "";
+    if (btn.dataset.act === "copy") { void navigator.clipboard.writeText(codeText); btn.textContent = "Copied"; setTimeout(() => (btn.textContent = "Copy"), 1200); }
+    else insertAtCursor(codeText);
+    return;
+  }
+  const link = target.closest<HTMLAnchorElement>("a[href]");
+  if (link) {
+    e.preventDefault();
+    const href = link.getAttribute("href") ?? "";
+    if (/^https?:\/\/[^\s'"`$;]+$/.test(href)) void runShell(state.root ?? "C:\\", `Start-Process '${href}'`);
+    else void openPathRef(href);
+    return;
+  }
+  const inline = target.closest<HTMLElement>(".md code");
+  if (inline && !inline.closest("pre")) void openPathRef(inline.textContent ?? "");
+}
+
+/** Opens `path`, `path:line` or `path#L12` if it names a file in the workspace. */
+async function openPathRef(ref: string) {
+  if (!state.root) return;
+  const m = ref.trim().match(/^([^\s:#]+?)(?::(\d+)(?::\d+)?|#L(\d+))?(?:-\d+)?$/);
+  if (!m || !/[./\\]/.test(m[1])) return;
+  const p = resolveInRoot(state.root, m[1]);
+  if (p && (await fs.exists(p))) await openFile(p, { line: Number(m[2] ?? m[3]) || undefined });
+}
+
+function insertAtCursor(text: string) {
+  const model = editor.getModel();
+  const sel = editor.getSelection();
+  if (!model || !sel) return toast("Open a file to insert code into.");
+  editor.executeEdits("kodu-chat", [{ range: sel, text, forceMoveMarkers: true }]);
+  editor.focus();
+}
+
+// ---------------- Composer, chips, history ----------------
+
+function chipEl(c: Ctx, onRemove: (() => void) | null, current = false) {
+  const workspaceItem = /^[a-zA-Z]:\\/.test(c.path);
+  const open = () => {
+    if (c.kind === "link") {
+      if (/^https?:\/\/[^\s'"`$;]+$/.test(c.path)) void runShell(state.root ?? "C:\\", `Start-Process '${c.path}'`);
+      return;
+    }
+    if (!workspaceItem) return;
+    if (c.kind === "folder") void reveal(c.path);
+    else void openFile(c.path, { line: c.startLine });
+  };
+  const title = c.kind === "external" ? `${c.path} (from outside the workspace)` : c.kind === "image" && !workspaceItem ? `${c.path} (pasted image)` : chipTitle(c);
+  return h("span", { class: `chip ${current ? "current" : ""} ${c.kind === "image" ? "image" : ""} ${c.kind === "link" ? `link ${c.status ?? ""}` : ""}`, title, onclick: open },
+    chipIcon(c), chipLabel(c), current ? h("span", { class: "chip-note" }, "current") : null,
+    onRemove ? h("span", { class: "chip-x", onclick: (e: MouseEvent) => { e.stopPropagation(); onRemove(); } }, icon("close")) : null);
+}
+
+function renderChips() {
+  clear(chipsEl);
+  const af = activeFile();
+  if (af && includeCurrent && !chips.some((c) => k(c.path) === k(af.path))) {
+    const sel = af.selection;
+    const c: Ctx = sel && !sel.isEmpty() ? { kind: "selection", path: af.path, startLine: sel.startLineNumber, endLine: sel.endLineNumber } : { kind: "file", path: af.path };
+    chipsEl.append(chipEl(c, () => { includeCurrent = false; renderChips(); }, true));
+  }
+  chips.forEach((c, i) => chipsEl.append(chipEl(c, () => { chips.splice(i, 1); renderChips(); })));
+  chipsEl.append(h("button", { class: "chip add", title: "Attach files or folders: type @ (or @/ to browse), drag them here, or paste", onclick: () => attachFile() }, icon("mention")));
+  if (af && !includeCurrent) chipsEl.append(h("button", { class: "chip add", title: "Include current file", onclick: () => { includeCurrent = true; renderChips(); } }, icon("add"), basename(af.path)));
+}
+
+async function attachFile() {
+  const res = await pickFile("Attach a file to the chat");
+  if (res) addAttachments([await attachmentForPath(res.path)]);
+  inputEl.focus();
+}
+
+function addAttachments(list: (Ctx | null)[]) {
+  for (const a of list) if (a && !chips.some((c) => sameCtx(c, a))) chips.push(a);
+  renderChips();
+}
+
+function autosize() {
+  inputEl.style.height = "auto";
+  inputEl.style.height = Math.min(260, inputEl.scrollHeight) + "px";
+}
+
+/** Manual compaction ("Compact chat now"): summarizes everything except the last turn. */
+async function compactNow() {
+  if (running) return toast("Wait for the agent to finish, then compact.");
+  if (!chat.messages.some((m) => m.role !== "user")) return toast("Nothing to compact yet.");
+  const limit = Math.max(0, summarizableLimit(chat.messages) - 1);
+  if (limit < 2) return toast("The chat is already compact.");
+  toast("Summarizing older turns…");
+  try {
+    const s = await summarizeMessages(chat.messages.slice(0, limit));
+    if (!s) return toast("Nothing to summarize.", "error");
+    summaryCache.set(chat.id, s);
+    chat.summary = s;
+    saveChats();
+    render();
+    toast(`Compacted — about ${Math.ceil(tokensSaved(chat.messages.slice(0, limit)) / 1000)}k tokens saved.`, "success");
+  } catch (err) {
+    toast(`Compaction failed: ${err}`, "error");
+  }
+}
+
+function updateCompactHint() {
+  if (!compactEl) return;
+  const s = chat.summary;
+  compactEl.classList.toggle("hidden", !s);
+  if (s) compactEl.textContent = "Context compacted — earlier turns are summarized for the model. The full history is still shown here.";
+}
+
+/** Radial context meter in the composer bar; hover/focus shows the exact numbers. */
+function updateCtxMeter() {
+  if (!ctxMeterEl) return;
+  const model = modelFor(mode);
+  // Mirror what the request will actually contain: when the chat has a summary,
+  // the folded range is replaced by it (otherwise a compacted chat would read
+  // 100% forever — raw history is no longer sent).
+  let msgs = chat.messages;
+  if (chat.summary) {
+    const limit = summarizableLimit(msgs);
+    msgs = [
+      { role: "user", content: `<summary_of_earlier_work>\n${chat.summary}\n</summary_of_earlier_work>` },
+      { role: "assistant", content: "Understood, continuing with that context." },
+      ...msgs.slice(limit),
+    ];
+  }
+  const { used, budget, pct } = contextUsage(model, sysForMeter, msgs);
+  const C = 2 * Math.PI * 8;
+  const ring = ctxMeterEl.querySelector<SVGCircleElement>(".ctx-ring-fg");
+  if (ring) ring.style.strokeDashoffset = String(C * (1 - pct / 100));
+  ctxMeterEl.querySelector<HTMLElement>(".ctx-pct")!.textContent = `${pct}%`;
+  const info = modelInfo(model);
+  const summary = chat.summary ? `\nOlder turns summarized (full history still in this chat).` : "";
+  const warn = pct >= 100 ? "\nOver budget — the next request will be summarized." : pct >= 85 ? "\nApproaching the compaction threshold." : "";
+  ctxMeterEl.title = `Context: ~${Math.round(used / 1000)}k of ${Math.round(budget / 1000)}k tokens (${pct}%)\n` +
+    `Model window: ${info ? Math.round(info.context / 1000) + "k" : "?"} tokens${summary}${warn}`;
+  ctxMeterEl.classList.toggle("ctx-warn", pct >= 85 && pct < 100);
+  ctxMeterEl.classList.toggle("ctx-full", pct >= 100);
+}
+
+function editUserMessage(m: UIMsg) {
+  if (running) return;
+  const idx = chat.messages.indexOf(m);
+  inputEl.value = m.display ?? m.content ?? "";
+  chips = (m.ctx ?? []).filter((c) => c.kind !== "selection" && !(c.kind === "image" && !c.dataUrl));
+  chat.messages = chat.messages.slice(0, idx);
+  autosize();
+  render();
+  inputEl.focus();
+}
+
+function retry(m: UIMsg) {
+  if (running) return;
+  chat.messages.splice(chat.messages.indexOf(m), 1);
+  void runAgent();
+}
+
+let namesRequested = false;
+function renderModelOptions() {
+  if (!modelSel) return;
+  clear(modelSel);
+  const current = modelFor(mode);
+  const models = [...new Set([current, ...state.settings["ai.models"]])];
+  for (const m of models) modelSel.append(h("option", { value: m, selected: m === current }, shortName(m)));
+  modelSel.append(h("option", { value: "__more" }, "Browse all models…"));
+  const info = modelInfo(current);
+  if (!info && !namesRequested) {
+    namesRequested = true; // show proper names once the model list has loaded
+    void loadModels().then(renderModelOptions);
+  }
+  modelSel.title =info ? `${info.name} (${current})\nUsed for ${mode} mode. Each mode remembers its own model.` : current;
+}
+
+/** Opens the model browser for the current chat mode. */
+export async function selectModel() {
+  await showModelPicker(mode, renderModelOptions);
+}
+
+export function currentChatModel() {
+  return modelFor(mode);
+}
+
+function chatsKey() {
+  return `chats:${state.root ? k(state.root) : "_"}`;
+}
+
+const lastChatKey = () => `chat:last:${state.root ? k(state.root) : "_"}`;
+
+function saveChats() {
+  if (!chat.messages.length) return;
+  chats = [chat, ...chats.filter((c) => c.id !== chat.id)].slice(0, 40);
+  if (state.root) store.set(lastChatKey(), chat.id);
+  const slim = (m: UIMsg): UIMsg => {
+    let out = m.role === "tool" && (m.content?.length ?? 0) > 8000 ? { ...m, content: cap(m.content!, 8000) } : m;
+    if (out.images || out.ctx?.some((c) => c.dataUrl || (c.text?.length ?? 0) > 4000)) {
+      // Images and large pasted files stay in memory only.
+      out = { ...out, images: undefined, ctx: out.ctx?.map((c) => ({ ...c, dataUrl: undefined, text: c.kind === "selection" ? c.text : undefined })) };
+    }
+    return out;
+  };
+  store.set(chatsKey(), chats.map((c) => ({ ...c, messages: c.messages.map(slim) })));
+}
+
+export function newChat() {
+  if (running) stop();
+  chat.queue = [];
+  editingQueued = -1;
+  saveChats();
+  chat = newChatObj();
+  chips = [];
+  includeCurrent = true;
+  if (state.root) store.set(lastChatKey(), "");
+  render();
+  renderQueue();
+  inputEl?.focus();
+}
+
+async function showHistory() {
+  const items = chats.map((c) => ({ label: c.title || "Untitled", description: `${new Date(c.created).toLocaleString()} · ${c.messages.filter((m) => m.role === "user").length} messages${c.cost ? " · " + formatCost(c.cost) : ""}`, icon: "comment-discussion", id: c.id }));
+  if (!items.length) return toast("No previous chats in this workspace.");
+  const chosen = await pick([...items, { label: "Clear chat history", description: "", icon: "trash", id: "__clear" }], { placeholder: "Open a previous chat" });
+  if (!chosen) return;
+  if (chosen.id === "__clear") {
+    if (await confirmBox("Delete all chats for this workspace?", "Delete", true)) {
+      for (const c of chats) void deleteCheckpoints(c.id);
+      chats = []; store.set(chatsKey(), []); newChat();
+    }
+    return;
+  }
+  const chosenChat = chats.find((c) => c.id === chosen.id);
+  if (chosenChat) switchChat(chosenChat); // keeps tabs, last-open pointer and checkpoints in sync
+}
+
+/** Makes a loaded chat consistent: every tool call needs a result, or the next request is rejected. */
+function repairMessages(msgs: UIMsg[]) {
+  const answered = new Set(msgs.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
+  for (const m of [...msgs]) for (const tc of m.tool_calls ?? []) {
+    if (!answered.has(tc.id)) {
+      msgs.push({ role: "tool", tool_call_id: tc.id, content: "Interrupted (the window was reloaded)." });
+      answered.add(tc.id);
+    }
+  }
+}
+
+export function onRootChanged() {
+  if (running) stop();
+  chats = store.get<Chat[]>(chatsKey(), []);
+  const lastId = state.root ? store.get<string>(lastChatKey(), "") : "";
+  chat = (lastId && chats.find((c) => c.id === lastId)) || chats[0] || newChatObj();
+  if (chat.id && !chats.includes(chat)) chats = [chat, ...chats];
+  hydrateSummary(chat);
+  cpsLoadedFor = "";
+  cps = {};
+  editingQueued = -1;
+  // One-time cleanup: older builds could leak the internal continue-prompt into
+  // user messages/queues (and it kept re-sending after restarts). Purge it and
+  // PERSIST the result — saveChats() only writes the active chat, so without an
+  // explicit write the stale queue survived every reload and re-fired.
+  const LEAK = "You stopped mid-task. Continue working from where you left off";
+  let purged = false;
+  const clean = (c: Chat) => {
+    const msgs = c.messages.filter((m) => !m.nudge && !(m.role === "user" && m.content?.startsWith(LEAK)));
+    if (msgs.length !== c.messages.length) { c.messages = msgs; purged = true; }
+    if (c.queue?.some((q) => q.text.startsWith(LEAK))) { c.queue = c.queue.filter((q) => !q.text.startsWith(LEAK)); purged = true; }
+  };
+  for (const c of chats) clean(c);
+  clean(chat);
+  if (purged) store.set(chatsKey(), chats);
+  repairMessages(chat.messages);
+  changes.clear();
+  renderChanges();
+  render();
+  void restoreChanges();
+  // A reload can leave queued messages stranded; resume the chain.
+  void runQueued();
+}
+
+// Saving during a run keeps a mid-run reload from losing the turn (step 1 of the plan).
+window.addEventListener("beforeunload", () => { if (chat.messages.length) saveChats(); });
+
+export function initAgent(host: HTMLElement) {
+  rootEl = host;
+  titleEl = h("span", { class: "chat-title" }, "New Chat");
+  messagesEl = h("div", { class: "chat-messages" });
+  messagesEl.addEventListener("click", onMessagesClick);
+  changesEl = h("div", { class: "changes hidden" });
+  chipsEl = h("div", { class: "chips" });
+  inputEl = h("textarea", { class: "chat-input", placeholder: "Ask, or describe a change… (@ files/folders, @/ to browse, drop/paste files; sends while the agent works are queued)", rows: 2, spellcheck: true });
+  sendBtn = h("button", { class: "send-btn", onclick: () => (running ? stop() : send()) });
+  modelSel = h("select", { class: "select", title: "Model" });
+  modeSel = h("select", { class: "select", title: "Mode (Shift+Tab to cycle)" },
+    h("option", { value: "agent", selected: mode === "agent" }, "Agent"),
+    h("option", { value: "plan", selected: mode === "plan" }, "Plan"),
+    h("option", { value: "ask", selected: mode === "ask" }, "Ask"));
+  costEl = h("span", { class: "muted small chat-cost" });
+  // SVG namespace elements (the radial ring) can't go through h().
+  ctxMeterEl = h("div", { class: "ctx-meter", tabindex: 0, role: "meter", "aria-label": "Context window usage" });
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg") as SVGSVGElement;
+  svg.setAttribute("class", "ctx-ring");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  const bg = document.createElementNS(NS, "circle");
+  bg.setAttribute("class", "ctx-ring-bg");
+  const fg = document.createElementNS(NS, "circle");
+  fg.setAttribute("class", "ctx-ring-fg");
+  const C = (2 * Math.PI * 8).toFixed(2);
+  for (const [c, attrs] of [[bg, { cx: "10", cy: "10", r: "8", fill: "none" }], [fg, { cx: "10", cy: "10", r: "8", fill: "none", "stroke-dasharray": C, "stroke-dashoffset": C, transform: "rotate(-90 10 10)" }]] as const) {
+    for (const [k2, v] of Object.entries(attrs)) c.setAttribute(k2, v);
+  }
+  svg.append(bg, fg);
+  ctxMeterEl.append(svg, h("span", { class: "ctx-pct" }));
+
+  modelSel.addEventListener("change", async () => {
+    if (modelSel.value === "__more") { renderModelOptions(); await selectModel(); }
+    else await setModelFor(mode, modelSel.value);
+    renderModelOptions();
+  });
+  modeSel.addEventListener("change", () => setMode(modeSel.value as Mode));
+  inputEl.addEventListener("input", () => autosize());
+  inputEl.addEventListener("paste", (e) => {
+    void attachmentsFromPaste(e, renderChips).then((list) => { if (list) addAttachments(list); });
+  });
+  inputEl.addEventListener("keydown", (e) => {
+    notePlainPaste(e);
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
+    else if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); setMode(mode === "agent" ? "plan" : mode === "plan" ? "ask" : "agent"); }
+    else if (e.key === "Escape" && running) { e.preventDefault(); stop(); }
+  });
+
+  host.append(
+    h("div", { class: "chat-header" },
+      chatTabsEl = h("div", { class: "chat-tabs" }),
+      h("span", { class: "spacer" }),
+      iconButton("add", "New Chat (Ctrl+Shift+L)", () => newChat()),
+      iconButton("fold-down", "Compact chat: summarize older turns to save tokens", () => void compactNow()),
+      iconButton("history", "Chat History", () => showHistory()),
+      iconButton("close", "Close (Ctrl+L)", () => bus.emit("toggle-chat", false))),
+    messagesEl,
+    changesEl,
+    queueEl = h("div", { class: "queue hidden" }),
+    compactEl = h("div", { class: "compact-hint hidden" }),
+    composerEl = h("div", { class: "composer" }, chipsEl, inputEl,
+      h("div", { class: "composer-bar" }, modeSel, modelSel, h("span", { class: "spacer" }), ctxMeterEl, costEl, sendBtn)),
+  );
+  initMentions(inputEl, composerEl, (a) => addAttachments([a]));
+  renderModelOptions();
+  bus.on("settings", renderModelOptions);
+  bus.on("active-editor", () => renderChips());
+  bus.on("selection", () => renderChips());
+  bus.on("chat-send", (text) => {
+    bus.emit("toggle-chat", true);
+    if (running) return toast("The agent is busy. Try again when it finishes.");
+    if (mode === "ask") setMode("agent");
+    inputEl.value = text as string;
+    void send();
+  });
+  // Files/folders dropped on the chat (from Windows or Kodu's explorer; see dnd.ts).
+  bus.on("chat-attach-paths", (paths) => {
+    bus.emit("toggle-chat", true);
+    void Promise.all((paths as string[]).map((p) => attachmentForPath(p))).then((list) => { addAttachments(list); inputEl.focus(); });
+  });
+  bus.on("chat-add-file", (p) => {
+    bus.emit("toggle-chat", true);
+    void attachmentForPath(p as string).then((a) => { addAttachments([a]); inputEl.focus(); });
+  });
+  render();
+}
+
+/** Ctrl+L: open the chat and focus it, attaching the editor selection if there is one. */
+export function focusChat() {
+  const af = activeFile();
+  if (af?.selection && !af.selection.isEmpty()) {
+    const sel = af.selection;
+    chips.push({ kind: "selection", path: af.path, startLine: sel.startLineNumber, endLine: sel.endLineNumber, text: af.model.getValueInRange(sel) });
+    includeCurrent = false;
+  }
+  renderChips();
+  inputEl.focus();
+}
+
+export function isChatFocused() {
+  return rootEl?.contains(document.activeElement) ?? false;
+}
