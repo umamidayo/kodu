@@ -330,8 +330,20 @@ export async function sync(kind: "pull" | "push" | "sync" | "fetch") {
     if ((await op(["pull", "--no-rebase"], kind)) === null) return;
   }
   if (kind === "push" || kind === "sync") {
-    const args = gitState.upstream ? ["push"] : ["push", "-u", "origin", "HEAD"];
-    if ((await op(args, kind)) === null) return;
+    if (!gitState.upstream) {
+      // Publishing: don't assume the remote is called "origin" — use the repo's
+      // only remote whatever its name; if there is none, say so instead of a
+      // cryptic git error.
+      let remotes = (await g(["remote"]).catch(() => "")).split("\n").map((r) => r.trim()).filter(Boolean);
+      if (!remotes.length) {
+        return toast("No remote configured — add one with:\ngit remote add origin <url>", "error", 8000);
+      }
+      const name = remotes.length === 1 ? remotes[0] : remotes.includes("origin") ? "origin" : null;
+      if (!name) {
+        return toast(`No upstream and multiple remotes (${remotes.join(", ")}) — run: git push -u <remote> HEAD`, "error", 8000);
+      }
+      if ((await op(["push", "-u", name, "HEAD"], kind)) === null) return;
+    } else if ((await op(["push"], kind)) === null) return;
   }
   if (kind === "fetch") await op(["fetch", "--all", "--prune"], kind);
   toast(kind === "fetch" ? "Fetched" : kind === "pull" ? "Pulled" : kind === "push" ? "Pushed" : "Synced", "success", 2000);
