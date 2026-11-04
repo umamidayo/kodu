@@ -35,21 +35,12 @@ function persistCheckpoints() {
   void saveCheckpoints(chat.id, cps);
 }
 
-/** The checkpoint turn a run belongs to: the newest *real* user message (nudges are internal). */
-function currentTurnMsg(): UIMsg | undefined {
-  for (let i = chat.messages.length - 1; i >= 0; i--) {
-    const m = chat.messages[i];
-    if (m.role === "user" && !m.nudge) return m;
-  }
-}
 type UIMsg = ChatMessage & {
   id?: string; // stable id, used to key checkpoints
   /** Internal "keep going" nudge; rendered as a small muted line, not a user bubble. */
   nudge?: boolean;
   /** Which auto-continue round produced this nudge (for the UI badge). */
   continueRound?: number;
-  /** The model ended its turn mid-work; the continue-prompt is injected at request time, never stored as a message. */
-  stall?: "todo" | "midwork";
   display?: string; // what the user typed (content also carries attached context)
   ctx?: Ctx[];
   images?: string[]; // data URLs sent alongside the text (vision models)
@@ -69,6 +60,8 @@ interface Chat {
   cost: number;
   /** Summary replacing old turns in API requests (the UI keeps the full history). */
   summary?: string;
+  /** How many leading messages the summary covers (fold point, per the meter). */
+  summaryCovers?: number;
   /** Messages waiting to run after the current turn (Cursor-style queue). */
   queue?: Queued[];
 }
@@ -91,10 +84,31 @@ let chat: Chat = newChatObj();
 type Mode = "agent" | "plan" | "ask";
 let mode: Mode = store.get<Mode>("chat:mode", "agent");
 
-let running: AbortController | null = null;
-let pendingApproval: { id: string; resolve: (ok: boolean | { ok: boolean; always?: boolean }) => void } | null = null;
+/** Active run per chat id — runs belong to their chat and survive tab switches. */
+const runs = new Map<string, AbortController>();
+/**
+ * Read alias for the *visible* chat's run, so the many UI read-sites of
+ * `running()` keep working; writes go through `runs` (in runAgent/stop).
+ */
+function running(): AbortController | null {
+  return runs.get(chat.id) ?? null;
+}
+/** The visible chat's pending approval, if any (read-only alias; the run ctx owns it). */
+function pendingApproval(): { id: string; resolve: (ok: boolean | { ok: boolean; always?: boolean }) => void } | null {
+  return runCtx && runCtx.c.id === chat.id ? runCtx.approval : null;
+}
+/** Per-run context (checkpoints + approval slot of the chat being run). */
+interface RunCtx {
+  c: Chat;
+  cps: ChatCheckpoints;
+  approval: { id: string; resolve: (ok: boolean | { ok: boolean; always?: boolean }) => void } | null;
+}
+let runCtx: RunCtx | null = null;
 const changes = new Map<string, Change>();
 const expanded = new Set<string>();
+
+/** Chat ids created this session that are still empty (kept as tabs until used or closed). */
+const emptyTabs = new Set<string>();
 let chips: Ctx[] = [];
 let includeCurrent = true;
 /** Index of the queue entry being edited, or -1. While editing, the queue is paused. */
@@ -104,7 +118,10 @@ let composerEl: HTMLElement;
 let rootEl: HTMLElement, titleEl: HTMLElement, messagesEl: HTMLElement, changesEl: HTMLElement, chipsEl: HTMLElement, compactEl: HTMLElement;
 let queueEl: HTMLElement;
 let chatTabsEl: HTMLElement;
+/** Stable "Working…" pill — updated in place, never rebuilt (would eat clicks). */
+let thinkingEl: HTMLElement;
 let inputEl: HTMLTextAreaElement, sendBtn: HTMLButtonElement, modelSel: HTMLSelectElement, modeSel: HTMLSelectElement, costEl: HTMLElement;
+let modeIconEl: HTMLElement, modeWrapEl: HTMLElement;
 let ctxMeterEl: HTMLElement;
 
 const k = (p: string) => normalize(p).toLowerCase();
@@ -113,9 +130,12 @@ function newChatObj(): Chat {
   return { id: crypto.randomUUID(), title: "", created: Date.now(), messages: [], cost: 0 };
 }
 
-/** Loads a chat's persisted summary into the in-memory cache. */
+/** Loads a chat's persisted summary into the in-memory caches. */
 function hydrateSummary(c: Chat) {
-  if (c.summary) summaryCache.set(c.id, c.summary);
+  if (c.summary) {
+    summaryCache.set(c.id, c.summary);
+    summaryCovers.set(c.id, c.summaryCovers ?? 0);
+  }
 }
 
 // ---------------- Tools ----------------
@@ -184,14 +204,16 @@ function inRoot(rel: string | undefined): string {
 function track(path: string, original: string | null) {
   if (!changes.has(k(path))) changes.set(k(path), { path, original });
   // Checkpoint: first touch of this file in the current turn records the original.
-  const turn = currentTurnMsg();
+  const ctx = runCtx;
+  const turn = ctx ? [...ctx.c.messages].reverse().find((m) => m.role === "user" && !m.nudge) : undefined;
   if (turn) {
     turn.id ??= crypto.randomUUID();
-    cps[turn.id] ??= [];
-    const list = cps[turn.id];
+    ctx!.cps[turn.id] ??= [];
+    const list = ctx!.cps[turn.id];
     if (!list.some((f) => f.path.toLowerCase() === path.toLowerCase())) {
       list.push({ path, original, writtenHash: 0 });
-      persistCheckpoints();
+      void saveCheckpoints(ctx!.c.id, ctx!.cps);
+      cpsGen++;
     }
   }
   renderChanges();
@@ -343,9 +365,9 @@ async function execTool(call: ToolCall): Promise<string> {
     }
     case "run_command": {
       const command = String(a.command ?? "");
-      if (!state.settings["ai.autoApproveCommands"] && !commandAllowed(command)) {
-        const ok = await new Promise<{ ok: boolean; always?: boolean }>((resolve) => { pendingApproval = { id: call.id, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
-        pendingApproval = null;
+      if (!state.settings["ai.autoApproveCommands"] && !sessionAllowAll && !commandAllowed(command)) {
+        const ok = await new Promise<{ ok: boolean; always?: boolean }>((resolve) => { runCtx!.approval = { id: call.id, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+        runCtx!.approval = null;
         if (ok.always) allowCommand(command);
         if (!ok.ok) return "The user declined to run this command.";
       }
@@ -410,10 +432,20 @@ type ApiMessage = Omit<ChatMessage, "content"> & { content: ChatMessage["content
 /** Summary text per chat id, persisted in chat.summary so a reload doesn't re-summarize. */
 const summaryCache = new Map<string, string>();
 let summarizing = false;
+/** How many messages (prefix of chat.messages) the summary covers, per chat id.
+ *  Written when compaction actually runs; the meter reads it so its number
+ *  only advances when the fold advances (never resets toward 0 per step). */
+const summaryCovers = new Map<string, number>();
 
 function apiMessages(msgs: UIMsg[], sys: string, vision: boolean): ApiMessage[] {
   const out: ApiMessage[] = [{ role: "system", content: sys }];
   for (const m of msgs) {
+    // Never send internal 'nudge' messages to the model — they're UI-only.
+    if (m.nudge) continue;
+    // Defense-in-depth: some older builds leaked an internal continue prompt into
+    // the chat as a user message ("You stopped mid-task..."). Never forward that
+    // string to the model; skip any user message that begins with it.
+    if (m.role === "user" && typeof m.content === "string" && m.content.startsWith("You stopped mid-task")) continue;
     if (m.role === "assistant" && !m.content && !m.tool_calls?.length) continue;
     const msg: ApiMessage = { role: m.role, content: m.content || (m.tool_calls?.length ? null : "") };
     if (m.images?.length) {
@@ -424,11 +456,6 @@ function apiMessages(msgs: UIMsg[], sys: string, vision: boolean): ApiMessage[] 
     if (m.tool_calls?.length) msg.tool_calls = m.tool_calls;
     if (m.tool_call_id) msg.tool_call_id = m.tool_call_id;
     out.push(msg);
-    // The model ended its turn mid-work: re-prompt it at request time. The nudge
-    // exists only in the request — never as a stored or visible chat message.
-    if (m.role === "assistant" && m.stall) {
-      out.push({ role: "user", content: NUDGE_TEXT });
-    }
   }
   return out;
 }
@@ -482,6 +509,8 @@ async function compactMessages(msgs: UIMsg[], sys: string, model: string): Promi
       text = s;
       summaryCache.set(chat.id, s);
       chat.summary = s;
+      summaryCovers.set(chat.id, limit);
+      chat.summaryCovers = limit;
       saveChats();
     } catch {
       return msgs; // summarizer failed; send the full history rather than dropping context
@@ -497,6 +526,18 @@ async function compactMessages(msgs: UIMsg[], sys: string, model: string): Promi
 }
 
 // ---------------- Command allowlist ----------------
+
+/** Allow all this session: auto-approves every command until the app closes. */
+let sessionAllowAll = false;
+/** Lets the status bar toggle the session-wide auto-approval. */
+export function setSessionAllowAll(on: boolean) {
+  sessionAllowAll = on;
+  bus.emit("chat-mode");
+}
+/** Status-bar read for the indicator. */
+export function isSessionAllowAll() {
+  return sessionAllowAll;
+}
 
 /** Per-repo command allowlist: `allow:<root>` → array of command prefixes. */
 function allowKey() {
@@ -541,7 +582,7 @@ async function send() {
   const text = inputEl.value.trim();
   if (!text) return;
   if (!state.root) return toast("Open a folder first so the agent can work in it.", "error");
-  if (running || editingQueued >= 0) return enqueue(text);
+  if (running() || editingQueued >= 0) return enqueue(text);
 
   const ctx: Ctx[] = [];
   const af = activeFile();
@@ -603,47 +644,47 @@ function enqueue(text: string) {
   render();
 }
 
-/** Runs queued messages one after another until the queue is empty or the user starts editing one. */
-let queueLoopRunning = false;
-async function runQueued() {
-  if (queueLoopRunning) return;
-  queueLoopRunning = true;
+/** Runs one chat's queued messages (call after a turn ends). Per-chat: the loop
+ *  targets `c` and only dispatches when that chat has no active run. */
+const queueLoops = new Set<string>();
+async function runQueued(c: Chat) {
+  if (queueLoops.has(c.id)) return;
+  queueLoops.add(c.id);
   try {
-    while (chat.queue?.length && editingQueued < 0) {
-      if (running) {
-        await new Promise<void>((r) => {
-          const check = setInterval(() => { if (!running) { clearInterval(check); r(); } }, 200);
-        });
-        if (editingQueued >= 0) return;
-        continue;
+    while (c.queue?.length && (editingQueued < 0 || chat !== c)) {
+      // Wait for this chat's own run (another chat's run doesn't block it).
+      while (runs.has(c.id)) {
+        await new Promise((r) => setTimeout(r, 200));
+        if (chat === c && editingQueued >= 0) return;
       }
-      const item = chat.queue[0];
-      chat.queue.shift();
-      renderQueue();
-      await sendQueued(item);
+      if (!c.queue.length || (chat === c && editingQueued >= 0)) return;
+      const item = c.queue.shift()!;
+      if (chat === c) renderQueue();
+      await sendQueued(c, item);
     }
   } finally {
-    queueLoopRunning = false;
-    renderQueue();
+    queueLoops.delete(c.id);
+    if (chat === c) renderQueue();
   }
 }
 
-/** Builds a queued message into a real user message and runs it. */
-async function sendQueued(item: Queued) {
-  const ctx: Ctx[] = item.ctx.map((c) => ({ ...c }));
+/** Builds a queued message into a real user message and runs it (in chat `c`). */
+async function sendQueued(c: Chat, item: Queued) {
+  const atts: Ctx[] = item.ctx.map((x) => ({ ...x }));
   let content = item.text;
   const images: string[] = [];
   const af = activeFile();
-  for (const c of ctx) {
-    if (c.kind === "file" && af && k(c.path) === k(af.path)) {
-      content += `\n\n<current_file path="${relative(state.root!, c.path)}" cursor_line="${c.startLine ?? 1}" />`;
+  for (const att of atts) {
+    if (att.kind === "file" && af && k(att.path) === k(af.path)) {
+      content += `\n\n<current_file path="${relative(state.root!, att.path)}" cursor_line="${att.startLine ?? 1}" />`;
       continue;
     }
-    content += `\n\n${await contextText(c, getFileContent)}`;
-    if (c.kind === "image" && c.dataUrl) images.push(c.dataUrl);
+    content += `\n\n${await contextText(att, getFileContent)}`;
+    if (att.kind === "image" && att.dataUrl) images.push(att.dataUrl);
   }
-  chat.messages.push({ id: crypto.randomUUID(), role: "user", content, display: item.text, ctx, images: images.length ? images : undefined });
-  if (!chat.title) { chat.title = item.text.slice(0, 60); titlePending = true; }
+  c.messages.push({ id: crypto.randomUUID(), role: "user", content, display: item.text, ctx: atts, images: images.length ? images : undefined });
+  if (!c.title) { c.title = item.text.slice(0, 60); titlePending = true; }
+  if (chat !== c) switchChat(c); // make it visible before its run starts
   await ensureCheckpoints();
   await runAgent();
 }
@@ -685,16 +726,16 @@ function doneEditingQueued(sendNow: boolean) {
   chips = [];
   includeCurrent = true;
   renderQueue();
-  if (sendNow && item?.text) void sendQueuedImmediately(item);
-  else void runQueued();
+  if (sendNow && item?.text) void sendQueuedImmediately(chat, item);
+  else void runQueued(chat);
 }
 
 /** Jump the queue: send this edited message next, then continue with the rest. */
-async function sendQueuedImmediately(item: Queued) {
-  chat.queue = queueItems().filter((q) => q.id !== item.id);
-  renderQueue();
-  await sendQueued(item);
-  void runQueued();
+async function sendQueuedImmediately(c: Chat, item: Queued) {
+  c.queue = (c.queue ?? []).filter((q) => q.id !== item.id);
+  if (chat === c) renderQueue();
+  await sendQueued(c, item);
+  void runQueued(c);
 }
 
 /** Moves a queued message between rows (drag handle or arrows). */
@@ -742,7 +783,7 @@ function renderQueue() {
           i < items.length - 1 ? iconButton("arrow-down", "Move down", () => moveQueued(item.id, 1)) : null,
           iconButton("edit", "Edit (pauses the queue)", () => editQueued(item.id)),
           iconButton("trash", "Remove from queue", () => removeQueued(item.id)),
-          h("button", { class: "btn small", onclick: () => void sendQueuedImmediately(item) }, "Send now")),
+          h("button", { class: "btn small", onclick: () => void sendQueuedImmediately(chat, item) }, "Send now")),
       });
     });
     if (items.length) {
@@ -780,37 +821,41 @@ function renderQueue() {
 }
 
 async function runAgent(modelOverride?: string) {
-  running = new AbortController();
+  const c = chat;
+  const ac = new AbortController();
+  runs.set(c.id, ac);
   const model = modelOverride || modelFor(mode);
-  const signal = running.signal;
+  const signal = ac.signal;
+  const prevCtx = runCtx;
+  runCtx = { c, cps: await loadCheckpoints(c.id), approval: null };
+  const ctx = runCtx;
   render();
   try {
     const sys = await systemPrompt();
     sysForMeter = sys;
-    await runLoop({ msgs: chat.messages, sys, model, tools: TOOLS.filter((t) => toolNames(mode).has(t.function.name)), maxSteps: state.settings["ai.maxSteps"], keepGoing: true });
+    await runLoop({ c, ctx, msgs: c.messages, sys, model, tools: TOOLS.filter((t) => toolNames(mode).has(t.function.name)), maxSteps: state.settings["ai.maxSteps"], keepGoing: true });
   } finally {
-    pendingApproval?.resolve(false);
-    pendingApproval = null;
-    running = null;
-    await hashTouchedFiles();
-    persistCheckpoints();
+    ctx.approval?.resolve(false);
+    runCtx = prevCtx;
+    runs.delete(c.id);
+    await hashTouchedFiles(c);
     saveChats();
     render();
     bus.emit("ai-cost");
   }
-  await maybeGenerateTitle();
+  await maybeGenerateTitle(c);
   // The queue waits for the turn to end, then runs the next message (paused while one is being edited).
   // After a manual Stop the queue stays put — the user decides when to continue.
-  if (editingQueued < 0 && !signal.aborted) void runQueued();
+  if (editingQueued < 0 && !signal.aborted) void runQueued(c);
 }
 
 /** After the first run of a chat, replaces the placeholder title with a short generated one. */
 let titlePending = false;
-async function maybeGenerateTitle() {
-  if (!titlePending || running || !state.root) return;
+async function maybeGenerateTitle(c: Chat) {
+  if (!titlePending || runs.size || !state.root) return;
   titlePending = false;
-  const first = chat.messages.find((m) => m.role === "user");
-  const answer = [...chat.messages].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
+  const first = c.messages.find((m) => m.role === "user");
+  const answer = [...c.messages].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
   if (!first || !answer) return;
   try {
     const out = await complete({
@@ -823,7 +868,7 @@ async function maybeGenerateTitle() {
     });
     const title = out.trim().replace(/^["'#\s]+|["'.\s]+$/g, "").slice(0, 60);
     if (title) {
-      chat.title = title;
+      c.title = title;
       saveChats();
       render();
     }
@@ -833,11 +878,11 @@ async function maybeGenerateTitle() {
 }
 
 /** After a run, record the content hash the agent last wrote, for later manual-edit warnings. */
-async function hashTouchedFiles() {
-  const turn = currentTurnMsg();
+async function hashTouchedFiles(c: Chat) {
+  const turn = [...c.messages].reverse().find((m) => m.role === "user" && !m.nudge);
   if (!turn?.id) return;
-  const list = cps[turn.id] ?? [];
-  for (const f of list) {
+  const list = runCtx?.c.id === c.id ? runCtx.cps : cps;
+  for (const f of list[turn.id] ?? []) {
     if (f.writtenHash) continue;
     try {
       if (await fs.exists(f.path)) f.writtenHash = contentHash(await fs.readFile(f.path));
@@ -848,8 +893,13 @@ async function hashTouchedFiles() {
 /** Tool definition in OpenAI function format. */
 interface ToolDef { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }
 
+/** Run-loop options. */
 interface LoopOpts {
-  /** The message array the loop reads and appends to (not necessarily `chat.messages`). */
+  /** The chat this run belongs to (run identity, cost accounting). */
+  c: Chat;
+  /** Per-run context: checkpoints and the approval slot of this chat. */
+  ctx: RunCtx;
+  /** The message array the loop reads and appends to (not necessarily the chat's). */
   msgs: UIMsg[];
   sys: string;
   model: string;
@@ -859,22 +909,6 @@ interface LoopOpts {
   onChange?: () => void;
   /** Auto-extend the budget while the agent makes progress (off for sub-agents). */
   keepGoing?: boolean;
-}
-
-/** True when the latest todo_write list in `msgs` still has pending items. */
-function todoListIncomplete(msgs: UIMsg[]): boolean {
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    for (const t of msgs[i].tool_calls ?? []) {
-      if (t.function.name !== "todo_write") continue;
-      try {
-        const todos = JSON.parse(t.function.arguments || "{}").todos ?? [];
-        return todos.some((x: { status: string }) => x.status !== "completed");
-      } catch {
-        return false;
-      }
-    }
-  }
-  return false;
 }
 
 /** Completed-item count of the latest todo_write list in `msgs` (-1 = none). */
@@ -892,9 +926,6 @@ function todoCompletedCount(msgs: UIMsg[]): number {
   return -1;
 }
 
-/** Nudge for an incomplete task list, injected at request time (never stored). */
-const NUDGE_TEXT = "Your task list still has items that are not completed. Continue working through the remaining tasks (keep exactly one in_progress). Do not reply with a summary until every task is completed — or update the list if a task turned out to be unnecessary.";
-
 /**
  * The stream → tools → repeat cycle, usable for the main chat and for sub-agents.
  *
@@ -904,14 +935,14 @@ const NUDGE_TEXT = "Your task list still has items that are not completed. Conti
  * Unproductiveness — identical call signatures repeated with no task-list
  * progress, or runs of errors — is counted; enough of it stops the run.
  */
-async function runLoop({ msgs, sys, model, tools, maxSteps, onChange, keepGoing }: LoopOpts) {
-  const signal = running!.signal;
+async function runLoop({ c, ctx, msgs, sys, model, tools, maxSteps, onChange, keepGoing }: LoopOpts) {
+  const signal = runs.get(c.id)!.signal;
   const render = onChange ?? (() => scheduleRender());
+  void ctx; // per-run checkpoint/approval state is read through runCtx in execTool
   const chunk = Math.max(5, maxSteps);
   const ceiling = keepGoing ? Math.max(chunk, state.settings["ai.maxStepsCeiling"] ?? 200) : chunk;
   let budget = chunk;
   let step = 0;
-  let nudges = 0; // request-time nudges when the model stops with an open todo list
   let unproductive = 0; // consecutive steps with no new work (repeat calls / errors)
   let lastCompleted = -1; // todo completed count, to detect task progress
   const seenCalls = new Set<string>(); // signatures of executed tool-call batches
@@ -962,14 +993,11 @@ async function runLoop({ msgs, sys, model, tools, maxSteps, onChange, keepGoing 
       break;
     } finally {
       endThinking();
-      // Consume stall flags: each one must inject the continue-prompt for exactly
-      // one request, then be cleared so it can't re-inject in later requests.
-      for (const m of msgs) delete m.stall;
       assistant.tool_calls = (assistant.tool_calls ?? []).filter(Boolean);
       assistant.tool_calls.forEach((tc) => { tc.id ||= "call_" + crypto.randomUUID().slice(0, 8); });
       if (!assistant.tool_calls.length) delete assistant.tool_calls;
       assistant.cost = noteUsage(model, usage);
-      chat.cost += assistant.cost;
+      c.cost += assistant.cost;
       if (usage && tFirst) {
         const u = usage as Usage;
         recordModelStats(model, { ttftMs: tFirst - t0, outTokens: u.completion_tokens, genMs: performance.now() - tFirst, cost: assistant.cost });
@@ -978,13 +1006,9 @@ async function runLoop({ msgs, sys, model, tools, maxSteps, onChange, keepGoing 
     }
     if (signal.aborted) break;
     if (!assistant.tool_calls?.length) {
-      // A finished-looking turn isn't finished if the task list still has open items.
-      if (todoListIncomplete(msgs) && nudges < 3) {
-        nudges++;
-        assistant.stall = "todo"; // prompt is injected at request time (see apiMessages)
-        budget += chunk; // still working → extend the budget
-        continue;
-      }
+      // Auto-continue disabled: do not re-prompt or automatically continue when the
+      // model appears to have stopped mid-task. Let the run end so the user can
+      // decide whether to continue.
       break; // the model ended its turn on purpose; that's the real stop signal
     }
 
@@ -1028,7 +1052,7 @@ async function runLoop({ msgs, sys, model, tools, maxSteps, onChange, keepGoing 
     }
     // A proposed plan ends the turn: the user reviews it before anything else happens.
     if (signal.aborted || assistant.tool_calls.some((c) => c.function.name === "propose_plan")) break;
-    if (msgs === chat.messages) saveChats(); // each step is durable, so a reload mid-run resumes cleanly
+    if (msgs === c.messages) saveChats(); // each step is durable, so a reload mid-run resumes cleanly
   }
   // Every tool call needs a result, or the next request is rejected.
   const answered = new Set(msgs.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
@@ -1065,7 +1089,9 @@ async function runSubagent(call: ToolCall, kind: "explore" | "general", task: st
   const msgs: UIMsg[] = [{ role: "user", content: task }];
   parentAssistant.subs ??= {};
   parentAssistant.subs[call.id] = msgs;
-  await runLoop({ msgs, sys: subagentSystem(kind, task), model, tools: subagentTools(kind), maxSteps: state.settings["ai.subagentMaxSteps"], onChange: () => scheduleRender() }); // no keepGoing: sub-agents must return, not stall silently
+  // Sub-agents share the parent run's context (checkpoints of its chat) but have
+  // no keepGoing: they must return, not stall silently.
+  await runLoop({ c: runCtx!.c, ctx: runCtx!, msgs, sys: subagentSystem(kind, task), model, tools: subagentTools(kind), maxSteps: state.settings["ai.subagentMaxSteps"], onChange: () => scheduleRender() });
   const lastText = [...msgs].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
   const steps = msgs.filter((m) => m.role !== "tool").length;
   const cost = msgs.reduce((s, m) => s + (m.cost ?? 0), 0);
@@ -1098,8 +1124,8 @@ async function execSubagents(calls: ToolCall[], parentAssistant: UIMsg, signal: 
 }
 
 function stop() {
-  pendingApproval?.resolve(false);
-  running?.abort();
+  pendingApproval()?.resolve(false);
+  running()?.abort();
 }
 
 // ---------------- Changes review ----------------
@@ -1153,6 +1179,12 @@ export function acceptAll() {
 function renderChanges() {
   if (!changesEl) return;
   saveChanges();
+  // Skip the DOM write when nothing changed: this runs on every streaming frame
+  // (via track() during edits) and rebuilding it eats clicks on Accept/Reject.
+  let sig = `${changes.size}:${store.get("changes:collapsed", false)}`;
+  for (const c of changes.values()) sig += `|${k(c.path)}:${c.original === null ? 1 : 0}:${c.original?.length ?? 0}`;
+  if (changesEl.dataset.sig === sig) return;
+  changesEl.dataset.sig = sig;
   clear(changesEl);
   changesEl.classList.toggle("hidden", !changes.size);
   if (!changes.size) return;
@@ -1230,6 +1262,13 @@ function scheduleRender() {
   requestAnimationFrame(() => { renderQueued = false; render(); });
 }
 
+/** True when `parent`'s children are exactly `els` (same nodes, same order) — used to skip DOM writes that would eat in-flight clicks. */
+function sameChildren(parent: HTMLElement, els: HTMLElement[]) {
+  if (parent.children.length !== els.length) return false;
+  for (let i = 0; i < els.length; i++) if (parent.children[i] !== els[i]) return false;
+  return true;
+}
+
 function render() {
   if (!messagesEl) return;
   const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
@@ -1237,22 +1276,19 @@ function render() {
   const results = new Map(chat.messages.filter((m) => m.role === "tool").map((m) => [m.tool_call_id!, m]));
   const els: HTMLElement[] = [];
   if (!chat.messages.length) els.push(emptyState());
-  const last = chat.messages[chat.messages.length - 1];  // A turn is the user message, or the run of assistant steps (thinking, tool calls, text) between two user messages.
+  const last = chat.messages[chat.messages.length - 1];
+  // A turn is the user message, or the run of assistant steps (thinking, tool calls, text) between two user messages.
   const turns: UIMsg[][] = [];
   for (const m of chat.messages) {
-    if (m.role === "tool") continue;
+    if (m.role === "tool" || m.nudge) continue; // nudges from older chats stay hidden
     const cur = turns[turns.length - 1];
-    // Assistant steps and internal nudges continue the current turn; only real user messages start one.
-    const boundary = m.role === "user" && !m.nudge;
-    // A nudge must never become its own turn (it would render as a fake user
-    // bubble); fold it into whatever turn is open.
-    if (m.nudge && cur) cur.push(m);
-    else if (!boundary && cur && cur[0].role === "assistant") cur.push(m);
+    // Assistant steps continue the current turn; only real user messages start one.
+    if (m.role !== "user" && cur && cur[0].role === "assistant") cur.push(m);
     else turns.push([m]);
   }
   for (const turn of turns) {
-    const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.cost, m === last, !!running,
-      JSON.stringify(m.tool_calls?.map((t) => [t.function.arguments.length, results.get(t.id)?.content?.length, expanded.has(t.id), pendingApproval?.id === t.id, changes.has(toolPathKey(t)), latestCallId(t.function.name) === t.id, m.subs?.[t.id]?.length])), subsSig(m), m.id ? `${cps[m.id]?.length ?? 0}:${cpsGen}` : 0].join("|")).join("||")
+    const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.cost, m === last, !!running(),
+      JSON.stringify(m.tool_calls?.map((t) => [t.function.arguments.length, results.get(t.id)?.content?.length, expanded.has(t.id), pendingApproval()?.id === t.id, changes.has(toolPathKey(t)), latestCallId(t.function.name) === t.id, m.subs?.[t.id]?.length])), subsSig(m), m.id ? `${cps[m.id]?.length ?? 0}:${cpsGen}` : 0].join("|")).join("||")
       + "#" + expanded.size;
     const cached = msgCache.get(turn[0]);
     if (cached && cached.sig === sig) { els.push(cached.el); continue; }
@@ -1260,18 +1296,31 @@ function render() {
     msgCache.set(turn[0], { sig, el });
     els.push(el);
   }
-  messagesEl.replaceChildren(...els);
-  if (planTab) renderPlanTab();
-  const busy = !last || last.role !== "assistant" || (!last.content && !last.reasoning && !last.tool_calls?.length);
-  if (running && (busy || pendingApproval)) {
+  // The "Working…" pill is a stable element updated in place, so it doesn't
+  // churn the DOM (and eat clicks) on every streaming frame.
+  if (running() && (last?.role !== "assistant" || (!last.content && !last.reasoning && !last.tool_calls?.length) || pendingApproval())) {
     const q = queueItems().length;
-    messagesEl.append(h("div", { class: "thinking" }, icon("sparkle"), h("span", { class: "dots" }),
-      pendingApproval ? "Waiting for your approval" : q ? `Working… (+${q} queued)` : "Working…"));
+    thinkingEl.textContent = "";
+    thinkingEl.append(icon("sparkle"), h("span", { class: "dots" }),
+      pendingApproval() ? "Waiting for your approval" : q ? `Working… (+${q} queued)` : "Working…");
+    els.push(thinkingEl);
   }
+  // Only rewrite the DOM when something actually changed: re-applying identical
+  // children detaches/re-attaches nodes and cancels clicks that are in flight
+  // (mousedown on Stop/Accept, then the node moved before mouseup).
+  if (subView) {
+    const view = subagentView(subView);
+    if (!sameChildren(messagesEl, [view])) messagesEl.replaceChildren(view);
+  } else if (!sameChildren(messagesEl, els)) messagesEl.replaceChildren(...els);
+  if (planTab) renderPlanTab();
   if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-  sendBtn.replaceChildren(icon(running ? "debug-stop" : "send"));
-  sendBtn.title = running ? "Stop (Esc)" : "Send (Enter)";
-  sendBtn.classList.toggle("stop", !!running);
+  const ic = running() ? "debug-stop" : "send";
+  if (sendBtn.dataset.ic !== ic) {
+    sendBtn.replaceChildren(icon(ic));
+    sendBtn.dataset.ic = ic;
+    sendBtn.title = running() ? "Stop (Esc)" : "Send (Enter)";
+    sendBtn.classList.toggle("stop", !!running());
+  }
   costEl.textContent = chat.cost ? formatCost(chat.cost) : "";
   costEl.title = "Cost of this chat";
   updateCompactHint();
@@ -1281,28 +1330,60 @@ function render() {
   renderChips();
 }
 
-/** Tab strip: one tab per saved chat (plus the active one), close buttons, + at the end. */
+/** Chat ids whose tab was closed by the user (the chat itself stays in history). */
+const closedKey = () => `chat:closed:${state.root ? k(state.root) : "_"}`;
+function closedTabIds(): Set<string> {
+  return new Set(store.get<string[]>(closedKey(), []));
+}
+function setTabClosed(id: string, closed: boolean) {
+  const s = closedTabIds();
+  if (closed) s.add(id); else s.delete(id);
+  store.set(closedKey(), [...s]);
+}
+
+/** Tab strip: one tab per open chat (plus the active one), close buttons, + at the end. */
 function renderChatTabs() {
   if (!chatTabsEl) return;
-  const list = chats.filter((c) => c.messages.length || c.queue?.length);
-  const activeIn = list.some((c) => c.id === chat.id);
-  const tabs = activeIn ? list : [chat, ...list];
-  clear(chatTabsEl);
+  // Freshly created chats are empty and not yet persisted; keep them as tabs for
+  // the session (an untitled tab must not vanish when you peek at another tab).
+  const closed = closedTabIds();
+  const all = chats.filter((c) => !closed.has(c.id) && (c.messages.length || c.queue?.length || emptyTabs.has(c.id)));
+  const activeIn = all.some((c) => c.id === chat.id);
+  const list = activeIn ? all : [chat, ...all];
+  // Stable tab order: new tabs open to the RIGHT of the current tab (like editors),
+  // independent of the recency order the history list uses. Persisted per workspace.
+  const orderKey = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
+  let order = store.get<string[]>(orderKey, []);
+  const inList = new Set(list.map((c) => c.id));
+  order = order.filter((id) => inList.has(id));
+  for (const c of list) if (!order.includes(c.id)) order.push(c.id);
+  store.set(orderKey, order);
+  const byId = new Map(list.map((c) => [c.id, c]));
+  const tabs = order.map((id) => byId.get(id)!).filter(Boolean);
   const label = (c: Chat) => c.title || (c.messages.length ? "Untitled" : "New Chat");
+  const sig = tabs.map((c) => `${c.id}:${c.title}:${runs.has(c.id) ? 1 : 0}:${c.id === chat.id ? 1 : 0}`).join("|");
+  if (chatTabsEl.dataset.sig === sig) return;
+  chatTabsEl.dataset.sig = sig;
+  clear(chatTabsEl);
   for (const c of tabs) {
     const active = c.id === chat.id;
-    const busy = active && !!running;
-    chatTabsEl.append(h("div", { class: `chat-tab ${active ? "active" : ""}`, title: label(c) },
+    const busy = runs.has(c.id); // any running tab shows ●, not just the visible one
+    const tab = h("div", { class: `chat-tab ${active ? "active" : ""}`, title: label(c) },
       h("span", { class: "chat-tab-label", onclick: () => switchChat(c) }, label(c) + (busy ? " ●" : "")),
-      h("span", { class: "chat-tab-close", title: active ? "Close tab (chat is kept in history)" : "Close tab", onclick: (e: MouseEvent) => { e.stopPropagation(); closeChatTab(c); } }, "×")));
+      h("span", { class: "chat-tab-close", title: "Close tab (chat is kept in history)", onclick: (e: MouseEvent) => { e.stopPropagation(); closeChatTab(c); } }, "×"));
+    // Middle-click closes the tab (prevent autoscroll, which would otherwise fire).
+    tab.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+    tab.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); closeChatTab(c); } });
+    chatTabsEl.append(tab);
   }
 }
 
-/** Switches to another chat without stopping a run in the current one — no: a
- *  run must stop first, since the loop writes to chat.messages. */
+/** Switches tabs. The previous chat's run keeps going in the background —
+ *  runs belong to their chat, so switching never stops anything. */
 function switchChat(c: Chat) {
   if (c.id === chat.id) return;
-  if (running) stop();
+  subView = null;
+  setTabClosed(c.id, false); // opening a chat (from history or a queue) shows its tab again
   saveChats();
   chat = c;
   hydrateSummary(c);
@@ -1316,7 +1397,7 @@ function switchChat(c: Chat) {
   void restoreChanges();
   render();
   inputEl.focus();
-  void runQueued(); // resume this chat's queue if it has one
+  void runQueued(chat); // resume this chat's queue if it has one
 }
 
 /** Closes a tab. The chat stays in history unless it's empty. */
@@ -1324,14 +1405,19 @@ function closeChatTab(c: Chat) {
   const isEmpty = !c.messages.length && !c.queue?.length;
   if (isEmpty) {
     chats = chats.filter((x) => x.id !== c.id);
+    emptyTabs.delete(c.id);
+    const orderKey = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
+    store.set(orderKey, store.get<string[]>(orderKey, []).filter((id) => id !== c.id));
     store.set(chatsKey(), chats);
+  } else {
+    setTabClosed(c.id, true);
   }
+  const closed = closedTabIds();
   if (c.id === chat.id) {
-    const rest = chats.filter((x) => x.id !== c.id);
+    const rest = chats.filter((x) => x.id !== c.id && !closed.has(x.id) && (x.messages.length || emptyTabs.has(x.id)));
     const next = rest[0];
     if (next) switchChat(next);
     else newChat(); // keeps lastChatKey="" and renders an empty chat
-    if (isEmpty) { renderChatTabs(); return; }
   }
   renderChatTabs();
 }
@@ -1369,11 +1455,6 @@ function emptyState() {
 
 function userEl(m: UIMsg) {
   const cpFiles = m.id ? cps[m.id] ?? [] : [];
-  // A leaked nudge must never offer Edit & resend — resending the internal
-  // continue-prompt is how it ended up in the composer (and then in the queue).
-  if (m.nudge) {
-    return h("div", { class: "nudge" }, icon("arrow-right"), " Nudged to continue the task list");
-  }
   return h("div", { class: "msg user" },
     h("div", { class: "msg-avatar" }, icon("account")),
     h("div", { class: "msg-main" },
@@ -1387,7 +1468,7 @@ function userEl(m: UIMsg) {
 
 /** Rolls the workspace (and the chat) back to just before a user message. */
 async function restoreCheckpoint(m: UIMsg) {
-  if (running || !m.id) return;
+  if (running() || !m.id) return;
   await ensureCheckpoints();
   const plan = await planRestore(cps, m.id);
   if (!plan.files.length) return toast("Nothing to restore for this message.", "info");
@@ -1451,16 +1532,8 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
     group = [];
   };
   for (const m of msgs) {
-    const live = !!running && m === last;
-    // Continuations are request-time flags now; show a muted marker when the
-    // model was re-prompted after this step (kept for chats saved by older versions).
-    if (m.nudge) {
-      main.append(h("div", { class: "nudge" }, icon("arrow-right"), " Auto-continued"));
-      continue;
-    }
-    if (m.stall && m !== last) {
-      main.append(h("div", { class: "nudge" }, icon("arrow-right"), " Auto-continued"));
-    }
+    const live = !!running() && m === last;
+    if (m.nudge) continue; // internal nudges saved by older versions stay hidden
     if (m.reasoning) group.push({ kind: "think", key: "think:" + msgKey(m), m, active: live && m.thinkMs === undefined });
     if (m.content) {
       flush();
@@ -1471,8 +1544,8 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
     }
     for (const t of m.tool_calls ?? []) {
       const result = results.get(t.id);
-      if (EXPLORE_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running });
-      else if (EDIT_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running });
+      if (EXPLORE_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running() });
+      else if (EDIT_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running() });
       else {
         flush();
         main.append(toolCard(t, result, live, subs));
@@ -1486,31 +1559,13 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
     }
   }
   flush();
-  // Stalled with rounds exhausted: offer a manual Continue (rare now — the budget
-  // auto-extends; this catches "stopped with no more tool calls" at the ceiling).
-  if (!running && msgs.includes(last) && midWork(msgs) && !chat.queue?.length) {
-    main.append(h("div", { class: "continue-bar" },
-      icon("arrow-right"),
-      h("span", null, "The agent stopped mid-task"),
-      h("button", { class: "btn small", onclick: () => void manualContinue() }, icon("play"), " Continue")));
-  }
   const cost = msgs.reduce((s, m) => s + (m.cost ?? 0), 0);
-  if (cost && !(running && msgs.includes(last))) main.append(h("div", { class: "msg-cost", title: "Cost of this response" }, formatCost(cost)));
+  if (cost && !(running() && msgs.includes(last))) main.append(h("div", { class: "msg-cost", title: "Cost of this response" }, formatCost(cost)));
   return el;
 }
 
 /** Token estimate of the last system prompt (cached so the meter can include it cheaply). */
 let sysForMeter = "";
-
-/** Manual continuation: flags the last tool-call step; the continue-prompt is
- *  injected at request time, never stored as a message. Used when the agent
- *  stops with no more tool calls despite the auto-extending budget. */
-async function manualContinue() {
-  if (running) return;
-  const lastAssistant = [...chat.messages].reverse().find((m) => m.role === "assistant");
-  if (lastAssistant) lastAssistant.stall = "midwork";
-  await runAgent();
-}
 
 function formatDuration(ms: number) {
   const s = Math.max(1, Math.round(ms / 1000));
@@ -1595,9 +1650,22 @@ function processGroup(items: ProcItem[], subs?: Record<string, UIMsg[]>) {
   if (isOpen) {
     box.append(h("div", { class: "proc-body" }, ...items.map((i) => i.kind === "think"
       ? h("div", { class: "proc-think" }, i.m.reasoning ?? "")
-      : toolCard(i.t, i.result, !!running, subs))));
+      : toolCard(i.t, i.result, !!running(), subs))));
   }
   return box;
+}
+
+/** The file an edit card points at: its live change, or the pre-turn original from the checkpoints. */
+function editTarget(path: string): Change | null {
+  const abs = resolveInRoot(state.root!, path);
+  if (!abs) return null;
+  const live = changes.get(k(abs));
+  if (live) return live;
+  for (const list of Object.values(cps)) {
+    const f = list.find((x) => k(x.path) === k(abs));
+    if (f) return { path: abs, original: f.original };
+  }
+  return null;
 }
 
 function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: Record<string, UIMsg[]>) {
@@ -1609,8 +1677,8 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
   if (name === SPAWN_TOOL) return subagentCard(t, a, result, subs);
   const out = result?.content ?? "";
   const failed = out.startsWith("Error") || out.startsWith("The user declined") || out.startsWith("Cancelled");
-  const awaiting = pendingApproval?.id === t.id;
-  const status = result ? (failed ? "error" : "done") : awaiting ? "approval" : live || running ? "running" : "cancelled";
+  const awaiting = pendingApproval()?.id === t.id;
+  const status = result ? (failed ? "error" : "done") : awaiting ? "approval" : live || running() ? "running" : "cancelled";
   const path = a.path ? String(a.path) : "";
   let ic = "tools", label: (Node | string)[] = [name];
   const code = (s: string) => h("code", null, s);
@@ -1643,27 +1711,28 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
     }
   }
   const isOpen = expanded.has(t.id);
-  const change = path && state.root ? changes.get(k(resolveInRoot(state.root, path) ?? "")) : undefined;
+  const reviewable = EDIT_TOOLS.has(name) && !failed && path && state.root ? editTarget(path) : null;
   // Category class for the colored left border: what the card did, at a glance.
   const cat = failed ? "error"
     : EDIT_TOOLS.has(name) ? "edits"
     : name === "run_command" ? "command"
     : name === "open_preview" || name === "preview_console" || name === "web_search" || name === "web_fetch" ? "preview"
     : "";
+  const toggle = () => { isOpen ? expanded.delete(t.id) : expanded.add(t.id); render(); };
   const card = h("div", { class: `tool-card ${status} ${cat}` },
-    h("div", { class: "tool-head", onclick: () => { isOpen ? expanded.delete(t.id) : expanded.add(t.id); render(); } },
+    h("div", { class: "tool-head", title: reviewable ? "Show the diff of this edit" : undefined, onclick: () => { if (reviewable) void reviewChange(reviewable); else toggle(); } },
       icon(ic, "tool-icon"), h("span", { class: "tool-label" }, ...label), h("span", { class: "spacer" }),
-      change && ["edit_file", "write_file", "delete_file"].includes(name) ? h("button", { class: "btn small", onclick: (e: MouseEvent) => { e.stopPropagation(); void reviewChange(change); } }, icon("diff"), " Review") : null,
       status === "running" ? icon("loading", "codicon-modifier-spin") : status === "error" ? icon("error", "err") : status === "done" ? icon("check", "ok") : status === "cancelled" ? icon("circle-slash") : null,
-      icon(isOpen ? "chevron-down" : "chevron-right")),
+      h("span", { class: "tool-chevron", title: isOpen ? "Hide details" : "Show details", onclick: (e: MouseEvent) => { e.stopPropagation(); toggle(); } }, icon(isOpen ? "chevron-down" : "chevron-right"))),
   );
   if (awaiting) {
     card.append(h("div", { class: "approval" },
       h("pre", { class: "approval-cmd" }, "> " + String(a.command ?? "")),
       h("div", { class: "approval-actions" },
-        h("button", { class: "btn small", onclick: () => pendingApproval?.resolve(false) }, "Skip"),
-        h("button", { class: "btn small", title: `Allow "${allowLabel(String(a.command ?? ""))}" in this workspace without asking`, onclick: () => pendingApproval?.resolve({ ok: true, always: true }) }, icon("pass"), " Always allow this"),
-        h("button", { class: "btn small primary", onclick: () => pendingApproval?.resolve(true) }, icon("play"), " Run"))));
+        h("button", { class: "btn small", onclick: () => pendingApproval()?.resolve(false) }, "Skip"),
+        h("button", { class: "btn small", title: `Allow "${allowLabel(String(a.command ?? ""))}" in this workspace without asking`, onclick: () => pendingApproval()?.resolve({ ok: true, always: true }) }, icon("pass"), " Always allow this"),
+        h("button", { class: "btn small", title: "Auto-approve every command for the rest of this session (also toggleable in the status bar)", onclick: () => { setSessionAllowAll(true); render(); pendingApproval()?.resolve(true); } }, icon("check-all"), " Allow all this session"),
+        h("button", { class: "btn small primary", onclick: () => pendingApproval()?.resolve(true) }, icon("play"), " Run"))));
   }
   if (isOpen) {
     const detail = name === "edit_file"
@@ -1674,7 +1743,8 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
   return card;
 }
 
-/** Card for a spawn_agent call: live status while streaming, click to see the sub-agent's transcript. */
+/** Card for a spawn_agent call: always a single line (Cursor-style). Clicking
+ *  opens the transcript in its own editor-area tab; the tab live-updates while the sub-agent streams. */
 function subagentCard(t: ToolCall, a: any, result: UIMsg | undefined, subs?: Record<string, UIMsg[]>) {
   const description = String(a.description ?? "Subagent");
   const kind = a.kind === "general" ? "general" : "explore";
@@ -1683,21 +1753,42 @@ function subagentCard(t: ToolCall, a: any, result: UIMsg | undefined, subs?: Rec
   const failed = out.startsWith("Error") || out.startsWith("Cancelled");
   const steps = msgs?.filter((m) => m.role !== "tool").length ?? 0;
   const cost = msgs?.reduce((s, m) => s + (m.cost ?? 0), 0) ?? 0;
-  const active = !result && !!running;
-  const isOpen = expanded.has(t.id);
-  const summary = result
-    ? `${failed ? "Failed · " : ""}${steps} step${steps === 1 ? "" : "s"}${cost ? " · " + formatCost(cost) : ""}`
-    : kind === "explore" ? "Researching" : "Working";
-  const card = h("div", { class: `tool-card ${result ? (failed ? "error" : "done") : "running"} ${failed ? "error" : "preview"}` },
-    h("div", { class: "tool-head", onclick: () => { isOpen ? expanded.delete(t.id) : expanded.add(t.id); render(); } },
+  const active = !result && !!running();
+  const summary = active
+    ? (kind === "explore" ? "Researching" : "Working")
+    : `${failed ? "Failed . " : ""}${steps} step${steps === 1 ? "" : "s"}${cost ? " . " + formatCost(cost) : ""}`;
+  const cid = chat.id;
+  return h("div", { class: `tool-card subagent-card ${result ? (failed ? "error" : "done") : "running"} ${failed ? "error" : ""}` },
+    h("div", { class: "tool-head", onclick: () => void openSubagentTab(cid, t.id, description, kind, msgs, out) },
       icon("hubot", "tool-icon"),
-      h("span", { class: "tool-label" }, `Subagent: ${description} `, h("span", { class: "muted" }, `(${kind}) · ${summary}`)),
+      h("span", { class: "tool-label" }, `Subagent: ${description} `, h("span", { class: "muted" }, `(${kind}) . ${summary}`)),
       h("span", { class: "spacer" }),
       active ? icon("loading", "codicon-modifier-spin") : failed ? icon("error", "err") : result ? icon("check", "ok") : icon("circle-slash"),
-      icon(isOpen ? "chevron-down" : "chevron-right")));
-  if (isOpen && msgs) {
-    const body = h("div", { class: "sub-body" });
-    for (const m of msgs) {
+      icon("chevron-right")));
+}
+
+/** The sub-agent transcript shown in the chat panel in place of the message list (null = chat view). */
+let subView: { cid: string; callId: string; description: string; kind: string; msgs: UIMsg[] | undefined; out: string } | null = null;
+
+/** Opens one sub-agent run's transcript inside the chat panel (live while its chat is running). */
+function openSubagentTab(cid: string, callId: string, description: string, kind: string, msgs: UIMsg[] | undefined, out: string) {
+  subView = { cid, callId, description, kind, msgs, out };
+  render();
+}
+
+/** Chat-panel view of one sub-agent run; replaces the message list until closed. */
+function subagentView(v: NonNullable<typeof subView>): HTMLElement {
+  const live = runs.has(v.cid);
+  const body = h("div", { class: "sub-view-body" });
+  if (!v.msgs?.length) {
+    body.append(h("div", { class: "muted", style: "padding:8px 2px" }, "(no transcript recorded for this sub-agent)"));
+    if (v.out) {
+      const el = h("div", { class: "md" });
+      el.innerHTML = md.parse(v.out) as string;
+      body.append(el);
+    }
+  } else {
+    for (const m of v.msgs) {
       if (m.role === "user") continue;
       if (m.role === "assistant" && m.reasoning) body.append(h("div", { class: "proc-think" }, m.reasoning));
       if (m.role === "assistant" && m.content) {
@@ -1705,26 +1796,41 @@ function subagentCard(t: ToolCall, a: any, result: UIMsg | undefined, subs?: Rec
         el.innerHTML = md.parse(m.content) as string;
         body.append(el);
       }
-      for (const tc of m.tool_calls ?? []) body.append(toolCard(tc, undefined, !m.role ? true : false));
+      for (const tc of m.tool_calls ?? []) body.append(toolCard(tc, undefined, false));
     }
-    card.append(body);
-  } else if (isOpen) {
-    card.append(h("pre", { class: "tool-body" }, cap(out || "(still running)", 8000)));
   }
-  return card;
+  return h("div", { class: "sub-view" },
+    h("div", { class: "sub-view-head" },
+      iconButton("arrow-left", "Back to chat", () => { subView = null; render(); }),
+      icon("hubot"), h("span", { class: "sub-view-title" }, `Subagent: ${v.description}`),
+      h("span", { class: "muted small" }, ` (${v.kind})`),
+      h("span", { class: "spacer" }),
+      live ? icon("loading", "codicon-modifier-spin") : null),
+    body);
 }
 
 // ---------------- Plan mode ----------------
 
 function setMode(m: Mode) {
   mode = m;
-  modeSel.value = m;
+  renderModeSeg();
   store.set("chat:mode", m);
   renderModelOptions();
   render();
   bus.emit("chat-mode");
 }
 
+/** Updates the mode dropdown's icon + color accent to the active mode. */
+function renderModeSeg() {
+  if (!modeSel || !modeIconEl) return;
+  modeSel.dataset.mode = mode;
+  modeIconEl.className = `mode-icon ${mode}`;
+  const ic = mode === "agent" ? "tools" : mode === "plan" ? "checklist" : "question";
+  const cur = modeIconEl.querySelector(".codicon");
+  if (cur?.classList.contains(`codicon-${ic}`)) return;
+  clear(modeIconEl);
+  modeIconEl.append(icon(ic));
+}
 /** Id of the most recent call to `name` in this chat (older plans/checklists render as superseded). */
 function latestCallId(name: string): string | undefined {
   for (let i = chat.messages.length - 1; i >= 0; i--) {
@@ -1799,7 +1905,7 @@ function planCard(t: ToolCall, _a: any, done: boolean) {
   const { title, plan } = planArgs(t);
   const latest = latestCallId("propose_plan") === t.id;
   // Open the plan tab as soon as a new plan starts streaming in.
-  if (latest && !done && running && !autoOpened.has(t.id)) {
+  if (latest && !done && running() && !autoOpened.has(t.id)) {
     autoOpened.add(t.id);
     queueMicrotask(() => void openPlanTab(t.id));
   }
@@ -1814,7 +1920,7 @@ function planCard(t: ToolCall, _a: any, done: boolean) {
       done && steps ? h("span", { class: "muted" }, ` · ${steps} steps`) : null) : null,
     latest && done ? h("div", { class: "plan-actions" },
       buildModelSel(),
-      h("button", { class: "btn small primary", disabled: !!running, onclick: () => buildPlan(title, plan, t.id) }, icon("play"), " Build"),
+      h("button", { class: "btn small primary", disabled: !!running(), onclick: () => buildPlan(title, plan, t.id) }, icon("play"), " Build"),
       h("button", { class: "btn small", onclick: () => openPlanTab(t.id) }, icon("go-to-file"), " Open plan"),
       h("span", { class: "spacer" }),
       h("span", { class: "muted small" }, "Reply to revise it")) : null);
@@ -1832,7 +1938,7 @@ function setBuildModel(id: string) {
 /** Small model dropdown shown next to the Build buttons (chat card + plan tab). */
 function buildModelSel(): HTMLSelectElement {
   const current = buildModel();
-  const sel = h("select", { class: "select build-model", title: "Model used to build this plan", disabled: !!running });
+  const sel = h("select", { class: "select build-model", title: "Model used to build this plan", disabled: !!running() });
   const models = [...new Set([modelFor("agent"), current, ...state.settings["ai.models"]])];
   for (const m of models) {
     const info = modelInfo(m);
@@ -1936,23 +2042,23 @@ function renderPlanTab() {
   const versionSel = h("select", { class: "select", title: "Plan version" },
     ...calls.map((c, i) => h("option", { value: c.id, selected: c === t }, `v${i + 1}${i === calls.length - 1 ? " (latest)" : ""}`)));
   versionSel.addEventListener("change", () => void openPlanTab(versionSel.value));
-  const status = !done ? ["loading", "Drafting…", "codicon-modifier-spin"] : built && running ? ["loading", "Building…", "codicon-modifier-spin"] : built ? ["pass", "Built", ""] : ["circle-large-outline", "Ready to build", ""];
+  const status = !done ? ["loading", "Drafting…", "codicon-modifier-spin"] : built && running() ? ["loading", "Building…", "codicon-modifier-spin"] : built ? ["pass", "Built", ""] : ["circle-large-outline", "Ready to build", ""];
 
   planTab.barEl.append(
     icon("checklist", "plan-bar-icon"),
     h("span", { class: "plan-bar-title", title }, title),
     versionSel,
-    h("span", { class: `plan-status ${built && !running ? "built" : ""}` }, icon(status[0], status[2]), " ", status[1]),
+    h("span", { class: `plan-status ${built && !running() ? "built" : ""}` }, icon(status[0], status[2]), " ", status[1]),
     h("span", { class: "spacer" }),
     ...(editing
       ? [h("button", { class: "btn small", onclick: () => { stopPlanEdit(); renderPlanTab(); } }, "Cancel"),
          h("button", { class: "btn small primary", onclick: () => savePlanEdit(t) }, icon("check"), " Save changes")]
-      : [h("button", { class: "btn small", disabled: !done || !!running, title: "Edit the plan markdown", onclick: () => startPlanEdit(t) }, icon("edit"), " Edit"),
-         h("button", { class: "btn small", disabled: !done || !!running || !latest, title: latest ? "Discard and draft a new plan" : "Only the latest plan can be regenerated", onclick: () => regeneratePlan(t) }, icon("refresh"), " Regenerate"),
+      : [h("button", { class: "btn small", disabled: !done || !!running(), title: "Edit the plan markdown", onclick: () => startPlanEdit(t) }, icon("edit"), " Edit"),
+         h("button", { class: "btn small", disabled: !done || !!running() || !latest, title: latest ? "Discard and draft a new plan" : "Only the latest plan can be regenerated", onclick: () => regeneratePlan(t) }, icon("refresh"), " Regenerate"),
          iconButton("save", "Save as .kodu/plans/*.md", () => savePlanFile(title, plan)),
          iconButton("copy", "Copy plan", () => { void navigator.clipboard.writeText(`# ${title}\n\n${plan}`); toast("Plan copied", "success", 1500); }),
          buildModelSel(),
-         h("button", { class: "btn primary plan-build", disabled: !done || !!running, title: "Switch to Agent mode and implement this plan", onclick: () => buildPlan(title, plan, t.id) }, icon("play"), built ? " Build again" : " Build")]),
+         h("button", { class: "btn primary plan-build", disabled: !done || !!running(), title: "Switch to Agent mode and implement this plan", onclick: () => buildPlan(title, plan, t.id) }, icon("play"), built ? " Build again" : " Build")]),
   );
 
   // Live task progress while (and after) this plan is built.
@@ -2001,25 +2107,12 @@ function todoList(todos: { content: string; status: string }[]) {
       h("span", { class: "muted small" }, `${doneCount}/${todos.length}`)),
     h("div", { class: "todo-progress" }, h("div", { class: "todo-bar", style: `width:${todos.length ? (doneCount / todos.length) * 100 : 0}%` })),
     ...todos.map((x) => h("div", { class: `todo-item ${x.status}` },
-      icon(x.status === "completed" ? "pass-filled" : x.status === "in_progress" ? "loading" : "circle-large-outline", x.status === "in_progress" && running ? "codicon-modifier-spin" : ""),
+      icon(x.status === "completed" ? "pass-filled" : x.status === "in_progress" ? "loading" : "circle-large-outline", x.status === "in_progress" && running() ? "codicon-modifier-spin" : ""),
       h("span", null, x.content))));
 }
 
-/** Cheap UI-only heuristic (no API call): should the manual Continue bar show? */
-function midWork(msgs: UIMsg[]): boolean {
-  if (pendingApproval) return false;
-  const lastAssistant = [...msgs].reverse().find((m) => m.role === "assistant");
-  if (!lastAssistant) return false;
-  if (lastAssistant.tool_calls?.some((c) => c.function.name === "propose_plan")) return false;
-  const text = (lastAssistant.content ?? "").trim();
-  if (!text) return false; // stopped with no text and no calls: error path, not a stall
-  if (/^(done|complete[d]?|all (tasks|checks) (pass|are done)|finished|that'?s (it|all))\b/i.test(text) && text.length < 120) return false;
-  if (/\?\s*$/.test(text)) return false;
-  return true;
-}
-
 async function buildPlan(title: string, plan: string, callId?: string) {
-  if (running) return;
+  if (running()) return;
   const model = buildModel();
   const info = modelInfo(model);
   if (info && !info.tags.includes("tool-use")
@@ -2033,7 +2126,7 @@ async function buildPlan(title: string, plan: string, callId?: string) {
 }
 
 async function regeneratePlan(t: ToolCall) {
-  if (running) return;
+  if (running()) return;
   let userIdx = chat.messages.findIndex((m) => m.tool_calls?.includes(t));
   while (userIdx >= 0 && chat.messages[userIdx].role !== "user") userIdx--;
   if (userIdx < 0) return;
@@ -2147,7 +2240,7 @@ function autosize() {
 
 /** Manual compaction ("Compact chat now"): summarizes everything except the last turn. */
 async function compactNow() {
-  if (running) return toast("Wait for the agent to finish, then compact.");
+  if (running()) return toast("Wait for the agent to finish, then compact.");
   if (!chat.messages.some((m) => m.role !== "user")) return toast("Nothing to compact yet.");
   const limit = Math.max(0, summarizableLimit(chat.messages) - 1);
   if (limit < 2) return toast("The chat is already compact.");
@@ -2157,6 +2250,8 @@ async function compactNow() {
     if (!s) return toast("Nothing to summarize.", "error");
     summaryCache.set(chat.id, s);
     chat.summary = s;
+    summaryCovers.set(chat.id, limit);
+    chat.summaryCovers = limit;
     saveChats();
     render();
     toast(`Compacted — about ${Math.ceil(tokensSaved(chat.messages.slice(0, limit)) / 1000)}k tokens saved.`, "success");
@@ -2176,16 +2271,18 @@ function updateCompactHint() {
 function updateCtxMeter() {
   if (!ctxMeterEl) return;
   const model = modelFor(mode);
-  // Mirror what the request will actually contain: when the chat has a summary,
-  // the folded range is replaced by it (otherwise a compacted chat would read
-  // 100% forever — raw history is no longer sent).
+  // Measure exactly what the next request will contain. When the chat has been
+  // compacted, everything before the recorded fold point is represented by the
+  // summary (a few hundred tokens), not by the raw messages. The fold point is
+  // stored when compaction runs — not re-derived per frame — so the meter
+  // advances monotonically instead of resetting toward 0 after every step.
   let msgs = chat.messages;
-  if (chat.summary) {
-    const limit = summarizableLimit(msgs);
+  const covers = chat.summary ? summaryCovers.get(chat.id) : undefined;
+  if (chat.summary && covers !== undefined) {
     msgs = [
       { role: "user", content: `<summary_of_earlier_work>\n${chat.summary}\n</summary_of_earlier_work>` },
       { role: "assistant", content: "Understood, continuing with that context." },
-      ...msgs.slice(limit),
+      ...msgs.slice(covers),
     ];
   }
   const { used, budget, pct } = contextUsage(model, sysForMeter, msgs);
@@ -2203,7 +2300,7 @@ function updateCtxMeter() {
 }
 
 function editUserMessage(m: UIMsg) {
-  if (running) return;
+  if (running()) return;
   const idx = chat.messages.indexOf(m);
   inputEl.value = m.display ?? m.content ?? "";
   chips = (m.ctx ?? []).filter((c) => c.kind !== "selection" && !(c.kind === "image" && !c.dataUrl));
@@ -2214,7 +2311,7 @@ function editUserMessage(m: UIMsg) {
 }
 
 function retry(m: UIMsg) {
-  if (running) return;
+  if (running()) return;
   chat.messages.splice(chat.messages.indexOf(m), 1);
   void runAgent();
 }
@@ -2252,6 +2349,7 @@ const lastChatKey = () => `chat:last:${state.root ? k(state.root) : "_"}`;
 
 function saveChats() {
   if (!chat.messages.length) return;
+  emptyTabs.delete(chat.id); // it has content now; it's a persisted tab
   chats = [chat, ...chats.filter((c) => c.id !== chat.id)].slice(0, 40);
   if (state.root) store.set(lastChatKey(), chat.id);
   const slim = (m: UIMsg): UIMsg => {
@@ -2266,11 +2364,30 @@ function saveChats() {
 }
 
 export function newChat() {
-  if (running) stop();
+  // Runs belong to their chat: opening a new tab NEVER stops the current run —
+  // it keeps streaming in the background (its tab shows the ● marker).
   chat.queue = [];
   editingQueued = -1;
   saveChats();
+  // An untouched "New Chat" tab from before is superseded — don't accumulate
+  // empty tabs for every + click.
+  if (!chat.messages.length && !chat.queue?.length) {
+    emptyTabs.delete(chat.id);
+    const ok = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
+    store.set(ok, store.get<string[]>(ok, []).filter((id) => id !== chat.id));
+  }
+  const prev = chat;
   chat = newChatObj();
+  // Editor convention: the new tab opens to the RIGHT of the previously active
+  // one. Done here (at creation) rather than guessing during render.
+  emptyTabs.add(chat.id);
+  const orderKey = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
+  const order = store.get<string[]>(orderKey, []);
+  if (!order.includes(chat.id)) {
+    const at = order.indexOf(prev.id);
+    order.splice(at >= 0 ? at + 1 : order.length, 0, chat.id);
+    store.set(orderKey, order);
+  }
   chips = [];
   includeCurrent = true;
   if (state.root) store.set(lastChatKey(), "");
@@ -2307,7 +2424,7 @@ function repairMessages(msgs: UIMsg[]) {
 }
 
 export function onRootChanged() {
-  if (running) stop();
+  if (running()) stop();
   chats = store.get<Chat[]>(chatsKey(), []);
   const lastId = state.root ? store.get<string>(lastChatKey(), "") : "";
   chat = (lastId && chats.find((c) => c.id === lastId)) || chats[0] || newChatObj();
@@ -2336,7 +2453,7 @@ export function onRootChanged() {
   render();
   void restoreChanges();
   // A reload can leave queued messages stranded; resume the chain.
-  void runQueued();
+  void runQueued(chat);
 }
 
 // Saving during a run keeps a mid-run reload from losing the turn (step 1 of the plan).
@@ -2350,12 +2467,17 @@ export function initAgent(host: HTMLElement) {
   changesEl = h("div", { class: "changes hidden" });
   chipsEl = h("div", { class: "chips" });
   inputEl = h("textarea", { class: "chat-input", placeholder: "Ask, or describe a change… (@ files/folders, @/ to browse, drop/paste files; sends while the agent works are queued)", rows: 2, spellcheck: true });
-  sendBtn = h("button", { class: "send-btn", onclick: () => (running ? stop() : send()) });
+  sendBtn = h("button", { class: "send-btn", onclick: () => (running() ? stop() : send()) });
   modelSel = h("select", { class: "select", title: "Model" });
-  modeSel = h("select", { class: "select", title: "Mode (Shift+Tab to cycle)" },
-    h("option", { value: "agent", selected: mode === "agent" }, "Agent"),
-    h("option", { value: "plan", selected: mode === "plan" }, "Plan"),
-    h("option", { value: "ask", selected: mode === "ask" }, "Ask"));
+  // Mode dropdown wrapped with a codicon that reflects the active mode
+  // (codicons theme properly; emoji rendering varies and looks off).
+  modeSel = h("select", { class: "select mode-select", title: "Mode (Shift+Tab to cycle)" },
+    h("option", { value: "agent" }, "Agent"),
+    h("option", { value: "plan" }, "Plan"),
+    h("option", { value: "ask" }, "Ask"));
+  modeSel.dataset.mode = mode;
+  modeIconEl = h("span", { class: "mode-icon" }, icon("tools"));
+  modeWrapEl = h("div", { class: "mode-wrap" }, modeIconEl, modeSel);
   costEl = h("span", { class: "muted small chat-cost" });
   // SVG namespace elements (the radial ring) can't go through h().
   ctxMeterEl = h("div", { class: "ctx-meter", tabindex: 0, role: "meter", "aria-label": "Context window usage" });
@@ -2387,14 +2509,13 @@ export function initAgent(host: HTMLElement) {
   inputEl.addEventListener("keydown", (e) => {
     notePlainPaste(e);
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
-    else if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); setMode(mode === "agent" ? "plan" : mode === "plan" ? "ask" : "agent"); }
-    else if (e.key === "Escape" && running) { e.preventDefault(); stop(); }
+    else if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); const next = mode === "agent" ? "plan" : mode === "plan" ? "ask" : "agent"; setMode(next); }
+    else if (e.key === "Escape" && running()) { e.preventDefault(); stop(); }
   });
 
   host.append(
     h("div", { class: "chat-header" },
-      chatTabsEl = h("div", { class: "chat-tabs" }),
-      h("span", { class: "spacer" }),
+      chatTabsEl = h("div", { class: "chat-tabs", onwheel: (e: WheelEvent) => { if (!e.deltaX && e.deltaY) { e.preventDefault(); chatTabsEl.scrollLeft += e.deltaY; } } }),
       iconButton("add", "New Chat (Ctrl+Shift+L)", () => newChat()),
       iconButton("fold-down", "Compact chat: summarize older turns to save tokens", () => void compactNow()),
       iconButton("history", "Chat History", () => showHistory()),
@@ -2402,9 +2523,10 @@ export function initAgent(host: HTMLElement) {
     messagesEl,
     changesEl,
     queueEl = h("div", { class: "queue hidden" }),
+    thinkingEl = h("div", { class: "thinking" }),
     compactEl = h("div", { class: "compact-hint hidden" }),
     composerEl = h("div", { class: "composer" }, chipsEl, inputEl,
-      h("div", { class: "composer-bar" }, modeSel, modelSel, h("span", { class: "spacer" }), ctxMeterEl, costEl, sendBtn)),
+      h("div", { class: "composer-bar" }, modeWrapEl, modelSel, h("span", { class: "spacer" }), ctxMeterEl, costEl, sendBtn)),
   );
   initMentions(inputEl, composerEl, (a) => addAttachments([a]));
   renderModelOptions();
@@ -2413,7 +2535,7 @@ export function initAgent(host: HTMLElement) {
   bus.on("selection", () => renderChips());
   bus.on("chat-send", (text) => {
     bus.emit("toggle-chat", true);
-    if (running) return toast("The agent is busy. Try again when it finishes.");
+    if (running()) return toast("The agent is busy. Try again when it finishes.");
     if (mode === "ask") setMode("agent");
     inputEl.value = text as string;
     void send();
@@ -2445,3 +2567,12 @@ export function focusChat() {
 export function isChatFocused() {
   return rootEl?.contains(document.activeElement) ?? false;
 }
+
+
+
+
+
+
+
+
+

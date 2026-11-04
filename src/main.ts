@@ -12,7 +12,7 @@ import { initExplorer, setRoot as setExplorerRoot, reveal } from "./explorer";
 import { initSearch, focusSearch } from "./search";
 import { initGit, refreshGit, gitState, commit, sync, checkoutBranch, generateMessage, focusCommitInput } from "./git";
 import { initTerminal, onPanelShown, newTerminal, killAllTerminals, shellProfiles } from "./terminal";
-import { initAgent, focusChat, newChat, onRootChanged, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel } from "./agent";
+import { initAgent, focusChat, newChat, onRootChanged, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll } from "./agent";
 import { initPreview, openPreview, reloadPreview, closePreview } from "./preview";
 import { openMarkdownPreview, isMarkdown } from "./mdPreview";
 import { shortName } from "./modelPicker";
@@ -122,8 +122,9 @@ const sbAuto = h("button", { class: "sb-item", onclick: () => toggleAutocomplete
 const sbModel = h("button", { class: "sb-item", title: "Model for the current chat mode (click to compare and change)", onclick: () => selectModel() });
 const sbCost = h("button", { class: "sb-item", title: "AI spend this session / Vercel AI Gateway credit balance", onclick: () => refreshCredits(true) });
 const sbIndex = h("button", { class: "sb-item hidden", title: "Codebase index (semantic search for the agent)", onclick: () => runCommand("index.menu") });
+const sbAllowAll = h("button", { class: "sb-item", title: "Agent command approvals: click to toggle auto-approve for this session (the agent runs commands without asking)", onclick: () => { setSessionAllowAll(!isSessionAllowAll()); renderStatus(); if (isSessionAllowAll()) toast("Agent commands will run without approval this session.", "info", 3000); } });
 const sbBoot = h("span", { class: "sb-item muted" });
-statusbar.append(sbBranch, sbSync, sbProblems, h("span", { class: "spacer" }), sbBoot, sbPos, sbLang, sbAuto, sbModel, sbIndex, sbCost);
+statusbar.append(sbBranch, sbSync, sbProblems, h("span", { class: "spacer" }), sbBoot, sbPos, sbLang, sbAuto, sbModel, sbIndex, sbAllowAll, sbCost);
 
 let credits: { balance: number; used: number } | null = null;
 async function refreshCredits(notify = false) {
@@ -158,7 +159,9 @@ function renderStatus() {
     sbPos.textContent = `Ln ${p?.lineNumber ?? 1}, Col ${p?.column ?? 1}${selLen ? ` (${selLen} selected)` : ""}`;
     sbLang.textContent = ed.languageName(af.path);
   }
-  const st = autocompleteStatus();
+  sbAllowAll.replaceChildren(icon(isSessionAllowAll() ? "check-all" : "shield"), isSessionAllowAll() ? " Auto" : " Approve");
+  sbAllowAll.classList.toggle("sb-on", isSessionAllowAll());
+    const st = autocompleteStatus();
   sbAuto.replaceChildren(icon(st === "loading" ? "loading" : state.settings["ai.autocomplete"] ? "sparkle-filled" : "sparkle", st === "loading" ? "codicon-modifier-spin" : ""), state.settings["ai.autocomplete"] ? " Tab" : " Tab off");  sbAuto.title = `AI autocomplete ${state.settings["ai.autocomplete"] ? "on" : "off"} (${state.settings["ai.autocompleteModel"]}) — click to toggle${st === "error" ? "\nLast request failed" : ""}`;
   sbAuto.classList.toggle("warn", st === "error");
   sbModel.replaceChildren(icon("hubot"), ` ${shortName(currentChatModel())}`);
@@ -468,6 +471,16 @@ function keyId(e: KeyboardEvent) {
 }
 
 window.addEventListener("keydown", (e) => {
+  // Escape always closes the topmost modal overlay — a safety valve so a broken
+  // close path can never permanently block the UI (as happened once when a
+  // stuck overlay covered the whole app).
+  if (e.key === "Escape" && document.querySelector(".overlay")) {
+    const top = [...document.querySelectorAll(".overlay")].at(-1)!;
+    top.remove();
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   if (document.querySelector(".overlay")) return; // modal dialogs handle their own keys
   const id = keyId(e);
   // Block browser reload / find / print shortcuts that don't make sense in an editor.
