@@ -3,13 +3,44 @@ mod fs;
 mod git;
 mod index;
 mod preview;
+mod presence;
 mod pty;
 mod search;
 mod watch;
 mod web;
 mod window;
 
+/// Dev builds get their own WebView2 profile. Without this, `tauri dev` uses the same
+/// profile as the installed Kodu (same identifier), so when the installed app is running the
+/// dev window attaches to *its* browser process, ignores its own browser flags, and has been
+/// freezing with runaway renderer memory. A separate profile also lets the dev build expose
+/// a DevTools port (chrome://inspect → localhost:9222) for diagnosing hangs.
+#[cfg(all(debug_assertions, windows))]
+fn isolate_dev_webview() {
+    let Some(local) = dirs::data_local_dir() else { return };
+    let dev = local.join("dev.kodu.editor.dev");
+    // One-time carry-over of the dev origin's localStorage (session, chats) from the shared profile.
+    let src = local.join(r"dev.kodu.editor\EBWebView\Default\Local Storage\leveldb");
+    let dst = dev.join(r"EBWebView\Default\Local Storage\leveldb");
+    if !dst.exists() && src.is_dir() {
+        if std::fs::create_dir_all(&dst).is_ok() {
+            for entry in std::fs::read_dir(&src).into_iter().flatten().flatten() {
+                if entry.file_name() != "LOCK" {
+                    let _ = std::fs::copy(entry.path(), dst.join(entry.file_name()));
+                }
+            }
+        }
+    }
+    // WebView2 reads these when the environment is created; they override Tauri's defaults.
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dev);
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--remote-debugging-port=9222");
+    }
+}
+
 pub fn run() {
+    #[cfg(all(debug_assertions, windows))]
+    isolate_dev_webview();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         // Remembers size, position and maximized state between launches.
@@ -64,6 +95,9 @@ pub fn run() {
             fs::list_files,
             fs::config_dir,
             fs::launch_path,
+            fs::show_in_explorer,
+            presence::presence_set,
+            presence::presence_clear,
             fs::is_new_window,
             fs::new_window,
             search::search,

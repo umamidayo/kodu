@@ -184,6 +184,22 @@ pub fn launch_path() -> Option<String> {
     Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
 }
 
+/// Opens the OS file explorer at `path`: a folder is opened, a file is opened with its folder and file selected.
+#[tauri::command]
+pub fn show_in_explorer(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err("Path does not exist".into());
+    }
+    let mut cmd = std::process::Command::new("explorer.exe");
+    if p.is_dir() {
+        cmd.arg(&path);
+    } else {
+        cmd.arg(format!("/select,{}", path));
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// True when this window was opened with File > New Window (start empty, don't reopen the last folder).
 #[tauri::command]
 pub fn is_new_window() -> bool {

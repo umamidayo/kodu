@@ -45,6 +45,15 @@ export interface Settings {
   /** Semantic codebase index (opt-in: embedding the workspace costs tokens). */
   "ai.indexEnabled": boolean;
   "ai.indexModel": string;
+  /** Show the current file and AI activity on your Discord profile (opt-in). */
+  "discord.presence": boolean;
+  /** Discord application id (from discord.com/developers) that the presence is registered under. */
+  "discord.clientId": string;
+  /** Privacy: which details appear in the Discord presence. */
+  "discord.showRepository": boolean;
+  "discord.showFile": boolean;
+  "discord.showLine": boolean;
+  "discord.showAiStatus": boolean;
 }
 
 export const defaultSettings: Settings = {
@@ -86,6 +95,12 @@ export const defaultSettings: Settings = {
   /** Semantic codebase index (opt-in: embedding the workspace costs tokens). */
   "ai.indexEnabled": false,
   "ai.indexModel": "openai/text-embedding-3-small",
+  "discord.presence": false,
+  "discord.clientId": "",
+  "discord.showRepository": true,
+  "discord.showFile": true,
+  "discord.showLine": false,
+  "discord.showAiStatus": true,
 };
 
 export const state = {

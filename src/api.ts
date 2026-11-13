@@ -33,6 +33,7 @@ export const fs = {
   exists: (path: string) => invoke<boolean>("path_exists", { path }),
   listFiles: (root: string, limit?: number) => invoke<string[]>("list_files", { root, limit }),
   configDir: () => invoke<string>("config_dir"),
+  showInExplorer: (path: string) => invoke<void>("show_in_explorer", { path }),
 };
 
 export const search = (root: string, query: string, regex: boolean, caseSensitive: boolean, maxResults?: number) =>

@@ -26,6 +26,7 @@ futures-util = "0.3.34"
 dirs = "7.0.0"
 window-vibrancy = "0.8.1"
 tauri-plugin-window-state = "2.5.0"
+discord-rich-presence = "1.1.0"
 
 [profile.release]
 opt-level = 3

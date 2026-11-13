@@ -213,6 +213,7 @@ function showMenu(e: MouseEvent, entry: DirEntry) {
     ...(entry.is_dir || /\.(html?|md|markdown)$/i.test(entry.name) ? [{ label: "Open Preview", icon: /\.(md|markdown)$/i.test(entry.name) ? "open-preview" : "globe", action: () => bus.emit("preview-open", entry.path) }] : []),
     { label: "Add to AI Chat", icon: "sparkle", action: () => bus.emit("chat-add-file", entry.path) },
     { label: "Open in Terminal", icon: "terminal", action: () => bus.emit("terminal-new", dir) },
+    { label: "Open in File Explorer", icon: "folder-opened", action: () => fs.showInExplorer(entry.path).catch((err) => toast(String(err), "error")) },
     { label: "Find in Folder…", icon: "search", action: () => bus.emit("search-in", state.root ? relative(state.root, dir) : "") },
     "-",
     { label: "Copy", keybinding: "Ctrl+C", icon: "copy", action: () => copyEntry(entry.path) },

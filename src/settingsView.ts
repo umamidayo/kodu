@@ -6,7 +6,7 @@ import { openFile, openCustomTab } from "./editor";
 import { getCredits, getSessionCost, formatCost, allModelInfos, modelStats, ModelStats } from "./ai";
 import { THEMES } from "./themes";
 
-type Section = "usage" | "appearance" | "editor" | "terminal" | "ai";
+type Section = "usage" | "appearance" | "editor" | "terminal" | "ai" | "discord";
 
 let host: HTMLElement | null = null;
 let bodyEl: HTMLElement | null = null;
@@ -42,6 +42,7 @@ function render() {
     ["editor", "edit", "Editor"],
     ["terminal", "terminal", "Terminal"],
     ["ai", "sparkle", "AI"],
+    ["discord", "comment-discussion", "Discord"],
   ];
   for (const [id, ic, label] of items) {
     nav.append(h("button", { class: `settings-nav-item ${current === id ? "active" : ""}`, onclick: () => { current = id; render(); } },
@@ -58,6 +59,7 @@ function render() {
     case "editor": renderEditor(); break;
     case "terminal": renderTerminal(); break;
     case "ai": renderAI(); break;
+    case "discord": renderDiscord(); break;
   }
 }
 
@@ -225,5 +227,18 @@ function renderAI() {
     textInput("ai.indexModel", "Embedding model"),
     h("div", { class: "settings-section-title" }, "Autocomplete"),
     toggle("ai.autocomplete", "Enable ghost-text suggestions"),
+  );
+}
+
+function renderDiscord() {
+  bodyEl!.append(
+    h("div", { class: "settings-section-title" }, "Discord presence", h("span", { class: "muted small" }, "needs the Discord desktop app running")),
+    toggle("discord.presence", "Show Discord presence", "shows what you're working on on your Discord profile"),
+    textInput("discord.clientId", "Discord client ID", "Application ID from discord.com/developers. For icons, upload the PNGs in assets/discord under Rich Presence → Art Assets"),
+    h("div", { class: "settings-section-title" }, "What to show"),
+    toggle("discord.showRepository", "Show repository name", "e.g. \"Working on Kodu\""),
+    toggle("discord.showFile", "Show file name", "e.g. \"Editing agent.ts\""),
+    toggle("discord.showLine", "Show line number", "e.g. \"line 42\" — the cursor's line in the active file"),
+    toggle("discord.showAiStatus", "Show AI activity", "e.g. \"AI is working\" while the agent runs"),
   );
 }

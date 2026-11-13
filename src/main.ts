@@ -20,6 +20,8 @@ import { initAutocomplete, inlineEdit, autocompleteStatus } from "./aiEditor";
 import { showProblems } from "./problems";
 import { initMergeConflicts } from "./mergeConflicts";
 import { buildIndex, clearIndex, indexStatus, indexProgress, initIndexer } from "./indexer";
+import { initPresence } from "./presence";
+import { initStallLog } from "./stallLog";
 import { showSettings } from "./settingsView";
 import { registerCommand, runCommand, showCommandPalette, quickOpen, invalidateFileCache, pick } from "./palette";
 import { initMenubar } from "./menubar";
@@ -547,6 +549,8 @@ async function boot() {
   initDnd();
   initMergeConflicts();
   initIndexer();
+  initPresence();
+  initStallLog();
   applyLayout();
   ed.monaco.editor.onDidChangeMarkers(() => renderStatus());
 

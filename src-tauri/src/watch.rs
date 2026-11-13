@@ -16,6 +16,12 @@ struct FsChanged {
     git: bool,
 }
 
+/// Build and dependency output changes constantly (thousands of files per build) and nobody
+/// edits it by hand, so it must not drive explorer/editor refreshes.
+fn is_noisy(path: &str) -> bool {
+    ["\\target\\", "\\node_modules\\", "\\dist\\"].iter().any(|seg| path.contains(seg))
+}
+
 /// Watches the workspace; emits `fs-changed` (debounced). Replaces any previous watcher.
 #[tauri::command]
 pub fn watch_root(app: AppHandle, state: State<WatchState>, root: String) -> Result<(), String> {
@@ -27,7 +33,7 @@ pub fn watch_root(app: AppHandle, state: State<WatchState>, root: String) -> Res
             let p = ev.path.to_string_lossy().into_owned();
             if p.contains("\\.git\\") || p.ends_with("\\.git") {
                 git = true;
-            } else {
+            } else if !is_noisy(&p) {
                 paths.push(p);
             }
         }

@@ -539,6 +539,11 @@ export function isSessionAllowAll() {
   return sessionAllowAll;
 }
 
+/** True while any chat has an agent run in progress (used by Discord presence). */
+export function isRunning() {
+  return runs.size > 0;
+}
+
 /** Per-repo command allowlist: `allow:<root>` → array of command prefixes. */
 function allowKey() {
   return `allow:${state.root ? k(state.root) : "_"}`;
