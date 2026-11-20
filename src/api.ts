@@ -44,6 +44,34 @@ export const git = (cwd: string, args: string[]) => invoke<string>("git", { cwd,
 export const runShell = (cwd: string, commandLine: string, timeoutSecs?: number) =>
   invoke<ShellOutput>("run_shell", { cwd, commandLine, timeoutSecs });
 
+export interface JobInfo {
+  id: number;
+  command_line: string;
+  running: boolean;
+  code: number | null;
+  output: string;
+}
+
+export const shellExec = (cwd: string, commandLine: string, timeoutSecs?: number) =>
+  invoke<ShellOutput>("shell_exec", { cwd, commandLine, timeoutSecs });
+export const shellReset = () => invoke<void>("shell_reset");
+export const jobStart = (cwd: string, commandLine: string) => invoke<number>("job_start", { cwd, commandLine });
+export const jobRead = (id: number) => invoke<JobInfo>("job_read", { id });
+export const jobList = () => invoke<JobInfo[]>("job_list");
+export const jobStop = (id: number) => invoke<void>("job_stop", { id });
+export const jobWrite = (id: number, input: string) => invoke<void>("job_write", { id, input });
+
+export interface McpTool {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export const mcpConnect = (name: string, command: string, args: string[], env: Record<string, string>, cwd: string) =>
+  invoke<McpTool[]>("mcp_connect", { name, command, args, env, cwd });
+export const mcpCall = (name: string, tool: string, args: unknown) => invoke<string>("mcp_call", { name, tool, arguments: args });
+export const mcpDisconnect = (name: string) => invoke<void>("mcp_disconnect", { name });
+
 // ---- Paths (Windows-style absolute paths; workspace-relative paths use forward slashes) ----
 
 export function normalize(p: string): string {

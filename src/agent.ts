@@ -1,15 +1,16 @@
 // AI chat + agent: streaming chat, workspace tools, command approval, reviewable edits, chat history.
 import { Marked } from "marked";
 import { state, bus, store } from "./state";
-import { fs, search as searchFiles, runShell, resolveInRoot, relative, basename, normalize, join } from "./api";
-import { h, icon, iconButton, clear, toast, escapeHtml, fuzzyScore, confirmBox } from "./ui";
+import { fs, search as searchFiles, runShell, shellExec, shellReset, jobStart, jobRead, jobList, jobStop, jobWrite, mcpConnect, mcpCall, mcpDisconnect, McpTool, resolveInRoot, relative, basename, normalize, join } from "./api";
+import { loadMcpServers, loadHooks, loadSkills, loadSlashCommands, expandCommand, runHooks, Skill, SlashCommand, HookConfig, McpServerConfig } from "./agentConfig";
+import { h, icon, iconButton, clear, toast, copyError, escapeHtml, fuzzyScore, confirmBox } from "./ui";
 import { streamChat, ChatMessage, ToolCall, Usage, noteUsage, formatCost, modelInfo, loadModels, recordModelStats, setModelAccess, accessFromError, complete } from "./ai";
 import { modelFor, setModelFor, showModelPicker, shortName } from "./modelPicker";
 import { openPreview, reloadPreview, previewInfo, formatPreviewLogs } from "./preview";
 import { invoke } from "@tauri-apps/api/core";
 import { activeFile, getFileContent, setFileContent, openFile, openDiff, closeDiff, handlePathMoved, editor, monaco, openCustomTab, setCustomTabTitle } from "./editor";
 import { pickFile, pick } from "./palette";
-import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, chipIcon, chipTitle, sameCtx, initMentions, notePlainPaste, htmlToText } from "./chatInput";
+import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, chipIcon, chipTitle, sameCtx, initMentions, initSlashCommands, SlashItem, notePlainPaste, htmlToText } from "./chatInput";
 import { reveal } from "./explorer";
 import { contextBudget, summarizableLimit, summarizeMessages, tokensSaved, contextUsage } from "./summarize";
 import { getProblems, fileProblems, formatProblems, openProblems } from "./problems";
@@ -130,14 +131,6 @@ function newChatObj(): Chat {
   return { id: crypto.randomUUID(), title: "", created: Date.now(), messages: [], cost: 0 };
 }
 
-/** Loads a chat's persisted summary into the in-memory caches. */
-function hydrateSummary(c: Chat) {
-  if (c.summary) {
-    summaryCache.set(c.id, c.summary);
-    summaryCovers.set(c.id, c.summaryCovers ?? 0);
-  }
-}
-
 // ---------------- Tools ----------------
 
 const str = (description: string) => ({ type: "string" as const, description });
@@ -158,6 +151,19 @@ const TOOLS = [
     { query: str("What to look for, in natural language"), k: { type: "integer", description: "Max results (default 8)" }, path: str("Optional sub-folder to limit results to") }, ["query"]),
   tool("web_search", "Search the web (DuckDuckGo). Returns titles, URLs and snippets. Use for current documentation, library versions, error messages, API changes — anything outside the workspace. Read a promising result with web_fetch before citing it.",
     { query: str("Search query"), max_results: { type: "integer", description: "Default 8, max 15" } }, ["query"]),
+  tool("shell_exec", "Run a PowerShell command in a persistent session: working directory, variables and environment carry over between calls. Prefer this over run_command. Output is captured. If it times out, the session is restarted.",
+    { command: str("PowerShell command or script"), timeout_seconds: { type: "integer", description: "Default 120, max 900" } }, ["command"]),
+  tool("shell_reset", "Restart the persistent shell session, discarding its working directory and variables.", {}, []),
+  tool("job_start", "Start a long-running command in the background (dev server, watcher, build) and return its job id. Use job_read to check its output later, and job_stop to stop it.",
+    { command: str("PowerShell command to run") }, ["command"]),
+  tool("job_read", "Read the status and recent output of a background job.", { id: { type: "integer", description: "Job id from job_start" } }, ["id"]),
+  tool("job_list", "List the background jobs started in this session and whether each is still running.", {}, []),
+  tool("job_stop", "Stop a background job and its child processes.", { id: { type: "integer", description: "Job id from job_start" } }, ["id"]),
+  tool("job_write", "Send a line of input to a background job's stdin, for programs that prompt for input. Use job_read afterwards to see the response.",
+    { id: { type: "integer", description: "Job id from job_start" }, input: str("Text to send, followed by a newline") }, ["id", "input"]),
+  tool("load_skill", "Load the full instructions of a skill listed under Skills in the system prompt.", { name: str("Skill name") }, ["name"]),
+  tool("switch_mode", "Ask the user to switch chat mode. Use \"agent\" when you need to edit files or run commands while in Ask or Plan mode. Use \"ask\" or \"plan\" to drop back to read-only. The user sees a prompt; switching to agent auto-approves after a short countdown unless they decline.",
+    { mode: { type: "string", enum: ["agent", "plan", "ask"], description: "The mode to switch to" }, reason: str("One sentence on why the mode change is needed") }, ["mode", "reason"]),
   tool("web_fetch", "Fetch a web page by URL and return its readable text (no scripts or styles). Use after web_search, or when the user pastes a link. Prefer reusing snippets when they already answer the question.",
     { url: str("Absolute http(s) URL") }, ["url"]),
   tool("edit_file", "Replace an exact string in an existing file. old_string must match the file exactly (including indentation) and be unique in the file unless replace_all is true. Always read the file before editing it.",
@@ -179,13 +185,15 @@ const TOOLS = [
     { title: str("Short plan title, e.g. \"Add dark mode toggle\""), plan: str("The plan in markdown: overview, files to change, a checklist of concrete steps as '- [ ] ' items, and risks/open questions") }, ["title", "plan"]),
 ];
 // Read-only tools (the preview tools don't change files, so every mode gets them).
-const READ_ONLY = new Set(["list_dir", "read_file", "search_files", "find_files", "open_preview", "preview_console", "get_problems", "codebase_search", "web_search", "web_fetch"]);
+const READ_ONLY = new Set(["list_dir", "read_file", "search_files", "find_files", "open_preview", "preview_console", "get_problems", "codebase_search", "web_search", "web_fetch", "job_read", "job_list", "load_skill"]);
+/** Tools that switch the chat's mode. Only the main chat gets these; sub-agents never do. */
+const MODE_TOOLS = new Set(["switch_mode"]);
 
 /** Tools the model may use in each mode. */
 function toolNames(m: Mode): Set<string> {
-  if (m === "ask") return READ_ONLY;
-  if (m === "plan") return new Set([...READ_ONLY, "propose_plan"]);
-  return new Set(TOOLS.map((t) => t.function.name).filter((n) => n !== "propose_plan"));
+  if (m === "ask") return new Set([...READ_ONLY, ...MODE_TOOLS]);
+  if (m === "plan") return new Set([...READ_ONLY, ...MODE_TOOLS, "propose_plan"]);
+  return new Set([...TOOLS.map((t) => t.function.name).filter((n) => n !== "propose_plan"), ...mcpTools.keys()]);
 }
 const MAX_RESULT = 40_000;
 
@@ -199,6 +207,25 @@ function inRoot(rel: string | undefined): string {
   const p = resolveInRoot(state.root!, rel || ".");
   if (!p) throw new Error(`Path "${rel}" is outside the workspace`);
   return p;
+}
+
+/**
+ * Resolves a path for a read-only tool. Paths outside the workspace are allowed after the user approves each one.
+ * Writes still go through inRoot().
+ */
+async function readablePath(callId: string, rel: string, interactive: boolean): Promise<string> {
+  const inside = resolveInRoot(state.root!, rel || ".");
+  if (inside) return inside;
+  const abs = rel.trim();
+  if (!/^[a-zA-Z]:[\\/]/.test(abs)) throw new Error(`Path "${rel}" is outside the workspace`);
+  if (state.settings["ai.autoApproveCommands"] || sessionAllowAll) return abs;
+  // Sub-agents can't prompt: their cards show no approval buttons, and parallel
+  // explores would overwrite each other in the run's single approval slot.
+  if (!interactive) throw new Error(`Path "${rel}" is outside the workspace. Sub-agents can only read workspace files; report back and let the main agent read it.`);
+  const ok = await new Promise<{ ok: boolean }>((resolve) => { runCtx!.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+  runCtx!.approval = null;
+  if (!ok.ok) throw new Error(`The user declined to read ${rel}.`);
+  return abs;
 }
 
 function track(path: string, original: string | null) {
@@ -232,7 +259,97 @@ async function checkProblemsSuffix(path: string) {
   return `\n\nNew problems in this file (fix before finishing):\n${formatProblems(fresh, 10)}`;
 }
 
-async function execTool(call: ToolCall): Promise<string> {
+/** Per-workspace config, loaded at the start of each run (see agentConfig.ts). */
+let skillsCache: Skill[] = [];
+let slashCache: SlashCommand[] = [];
+let hooksCache: HookConfig = {};
+/** MCP tools connected for this workspace, keyed by their model-facing name (mcp__server__tool). */
+const mcpTools = new Map<string, { server: string; tool: string; def: ReturnType<typeof tool> }>();
+/** Root + config the current connections were made for; any change reconnects. */
+let mcpSig = "";
+
+/** Model-facing tool name: providers allow [a-zA-Z0-9_-]{1,64}, so long names are shortened with a hash. */
+function mcpToolName(server: string, toolName: string): string {
+  const full = `mcp__${server}__${toolName}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+  if (full.length <= 64) return full;
+  let hash = 0;
+  for (const ch of full) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return `${full.slice(0, 55)}_${hash.toString(36).slice(0, 8)}`;
+}
+
+/** Connects the MCP servers from the workspace config. Reconnects when the config changed or a
+ *  server failed last time. Failures are reported to the user, not thrown. */
+async function connectMcp(root: string): Promise<string[]> {
+  const servers = await loadMcpServers(root);
+  const sig = root + "\n" + JSON.stringify(servers);
+  if (sig === mcpSig) return [];
+  for (const server of new Set([...mcpTools.values()].map((t) => t.server))) mcpDisconnect(server).catch(() => {});
+  mcpTools.clear();
+  const errors: string[] = [];
+  for (const [name, cfg] of Object.entries(servers) as [string, McpServerConfig][]) {
+    try {
+      const list: McpTool[] = await mcpConnect(name, cfg.command, cfg.args ?? [], cfg.env ?? {}, cfg.cwd ? resolveInRoot(root, cfg.cwd) ?? root : root);
+      for (const t of list) {
+        const key = mcpToolName(name, t.name);
+        mcpTools.set(key, { server: name, tool: t.name, def: tool(key, t.description || t.name, (t.input_schema?.properties as Record<string, unknown>) ?? {}, (t.input_schema?.required as string[]) ?? []) });
+      }
+    } catch (err) {
+      errors.push(`MCP server "${name}": ${err}`);
+    }
+  }
+  // Remember the config only when everything connected, so a failed server is retried next run.
+  mcpSig = errors.length ? "" : sig;
+  return errors;
+}
+
+function mcpDefs() {
+  return [...mcpTools.values()].map((t) => t.def);
+}
+
+async function callMcpTool(callId: string, name: string, args: unknown): Promise<string> {
+  const entry = mcpTools.get(name);
+  if (!entry) return `Error: unknown tool ${name}`;
+  if (!state.settings["ai.autoApproveCommands"] && !sessionAllowAll) {
+    const ok = await new Promise<{ ok: boolean }>((resolve) => { runCtx!.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+    runCtx!.approval = null;
+    if (!ok.ok) return "The user declined to run this tool.";
+  }
+  const text = await mcpCall(entry.server, entry.tool, args);
+  return text || "(no output)";
+}
+
+/** Runs the matching PreToolUse/PostToolUse hooks. A blocking PreToolUse hook stops the call. */
+async function runToolHook(event: "PreToolUse" | "PostToolUse", call: ToolCall, result?: string): Promise<{ blocked: boolean; messages: string[] }> {
+  const rules = hooksCache[event];
+  if (!rules?.length || !state.root) return { blocked: false, messages: [] };
+  let input: unknown = {};
+  try { input = JSON.parse(call.function.arguments || "{}"); } catch { /* keep empty */ }
+  const payload = { hook_event_name: event, tool_name: call.function.name, tool_input: input, tool_response: result, cwd: state.root };
+  return runHooks(rules, call.function.name, payload, async (command, stdin) => {
+    // Base64 keeps the payload from breaking the PowerShell wrapper (quotes, here-string terminators).
+    let binary = "";
+    for (const b of new TextEncoder().encode(stdin)) binary += String.fromCharCode(b);
+    const encoded = btoa(binary);
+    const root = state.root!.replace(/'/g, "''");
+    // Claude Code hooks read the JSON payload from stdin. PowerShell can pipe it into a single
+    // command (`python hook.py`, `node x.js`); compound scripts get it from $env:KODU_HOOK_INPUT.
+    const simple = !/[;\n{}]/.test(command) && !/^\s*(if|for|foreach|while|switch|try|function|param|\$|&|\.)\b/i.test(command);
+    const wrapped = [
+      `$env:KODU_HOOK_INPUT = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`,
+      `$env:CLAUDE_PROJECT_DIR = '${root}'; $env:KODU_PROJECT_DIR = '${root}'`,
+      // UTF-8 without a BOM: a BOM in the piped payload breaks JSON parsers in the hook.
+      "$OutputEncoding = New-Object System.Text.UTF8Encoding $false",
+      simple ? `$env:KODU_HOOK_INPUT | ${command}` : command,
+      // -Command collapses exit codes to 0/1; pass the hook's own code through (2 = block).
+      "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }",
+    ].join("\n");
+    const res = await runShell(state.root!, wrapped, 60).catch((e) => ({ code: 1, stdout: String(e), stderr: "", timed_out: false }));
+    return { code: res.code, out: [res.stdout, res.stderr].filter(Boolean).join("\n") };
+  });
+}
+
+/** Runs one tool call. `interactive` is false for sub-agents, which must never wait on an approval prompt. */
+async function execTool(call: ToolCall, interactive = true): Promise<string> {
   let a: any;
   try {
     a = JSON.parse(call.function.arguments || "{}");
@@ -263,12 +380,13 @@ async function execTool(call: ToolCall): Promise<string> {
     case "todo_write":
       return `Task list updated (${(a.todos ?? []).filter((t: any) => t.status === "completed").length}/${(a.todos ?? []).length} done).`;
     case "list_dir": {
-      const entries = await fs.readDir(inRoot(a.path));
+      const entries = await fs.readDir(await readablePath(call.id, a.path ?? ".", interactive));
       if (!entries.length) return "(empty directory)";
       return entries.slice(0, 1000).map((e) => (e.is_dir ? e.name + "/" : e.name)).join("\n") + (entries.length > 1000 ? `\n… and ${entries.length - 1000} more` : "");
     }
     case "read_file": {
-      const text = (await getFileContent(inRoot(a.path))).replace(/\r\n/g, "\n");
+      const p = await readablePath(call.id, a.path ?? "", interactive);
+      const text = (await getFileContent(p)).replace(/\r\n/g, "\n");
       const lines = text.split("\n");
       const start = Math.max(1, Number(a.start_line) || 1);
       const end = Math.min(lines.length, Number(a.end_line) || start + 1999);
@@ -363,16 +481,18 @@ async function execTool(call: ToolCall): Promise<string> {
       handlePathMoved(path, null);
       return `Deleted ${relative(root, path)}.`;
     }
-    case "run_command": {
+    case "run_command":
+    case "shell_exec":
+    case "job_start": {
       const command = String(a.command ?? "");
-      if (!state.settings["ai.autoApproveCommands"] && !sessionAllowAll && !commandAllowed(command)) {
-        const ok = await new Promise<{ ok: boolean; always?: boolean }>((resolve) => { runCtx!.approval = { id: call.id, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
-        runCtx!.approval = null;
-        if (ok.always) allowCommand(command);
-        if (!ok.ok) return "The user declined to run this command.";
+      if (!(await approveCommand(call.id, command))) return "The user declined to run this command.";
+      if (name === "job_start") {
+        const id = await jobStart(root, command);
+        return `Started background job ${id}. Use job_read ${id} to check its output, or job_stop ${id} to stop it.`;
       }
       render();
-      const res = await runShell(root, command, Math.min(Number(a.timeout_seconds) || 120, 900));
+      const timeout = Math.min(Number(a.timeout_seconds) || 120, 900);
+      const res = name === "shell_exec" ? await shellExec(root, command, timeout) : await runShell(root, command, timeout);
       if (res.timed_out) {
         // Dev servers etc. keep running in the background; whatever was printed is still useful.
         const out = [res.stdout.trimEnd(), res.stderr.trimEnd() ? `[stderr]\n${res.stderr.trimEnd()}` : ""].filter(Boolean).join("\n");
@@ -381,13 +501,54 @@ async function execTool(call: ToolCall): Promise<string> {
       const out = [res.stdout.trimEnd(), res.stderr.trimEnd() ? `[stderr]\n${res.stderr.trimEnd()}` : ""].filter(Boolean).join("\n");
       return cap(`Exit code: ${res.code ?? "?"}\n${out || "(no output)"}`, 30_000);
     }
+    case "shell_reset":
+      await shellReset();
+      return "Shell session restarted.";
+    case "job_read": {
+      const j = await jobRead(Number(a.id));
+      return `Job ${j.id} (${j.running ? "running" : `exited with code ${j.code ?? "?"}`}): ${j.command_line}\n${j.output || "(no output yet)"}`;
+    }
+    case "job_list": {
+      const jobs = await jobList();
+      if (!jobs.length) return "No background jobs in this session.";
+      return jobs.map((j) => `${j.id}  ${j.running ? "running" : `exited (${j.code ?? "?"})`}  ${j.command_line}`).join("\n");
+    }
+    case "job_stop":
+      await jobStop(Number(a.id));
+      return `Stopped job ${a.id}.`;
+    case "switch_mode": {
+      const target = String(a.mode ?? "") as Mode;
+      if (!["agent", "plan", "ask"].includes(target)) return "Error: mode must be agent, plan or ask.";
+      if (target === mode) return `Already in ${target} mode.`;
+      // Dropping access never needs approval; gaining edit and command access does.
+      if (target !== "agent") {
+        setMode(target);
+        return `Switched to ${target} mode.`;
+      }
+      const granted = await askModeSwitch(call.id);
+      if (!granted) return "The user kept the current mode and declined the switch to agent mode.";
+      setMode("agent");
+      return "Switched to agent mode. You can now edit files and run commands.";
+    }
+    case "job_write": {
+      const input = String(a.input ?? "");
+      if (!(await approveCommand(call.id, `job ${a.id} input: ${input}`))) return "The user declined to send this input.";
+      await jobWrite(Number(a.id), input);
+      return `Sent input to job ${a.id}. Use job_read to see the response.`;
+    }
+    case "load_skill": {
+      const skill = skillsCache.find((s) => s.name === a.name);
+      if (!skill) return `Error: no skill named "${a.name}". Available: ${skillsCache.map((s) => s.name).join(", ") || "none"}.`;
+      return skill.body;
+    }
   }
+  if (name.startsWith("mcp__")) return callMcpTool(call.id, name, a);
   return `Error: unknown tool ${name}`;
 }
 
 // ---------------- System prompt ----------------
 
-async function systemPrompt(): Promise<string> {
+async function systemPrompt(forMode: Mode = mode): Promise<string> {
   const root = state.root!;
   let rules = "";
   for (const f of ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".kodu/rules.md"]) {
@@ -395,16 +556,17 @@ async function systemPrompt(): Promise<string> {
     if (await fs.exists(p)) rules += `\n<project_rules file="${f}">\n${cap(await fs.readFile(p).catch(() => ""), 15000)}\n</project_rules>\n`;
   }
   const top = await fs.readDir(root).catch(() => []);
-  const af = activeFile();
+  // Keep this prompt stable between turns (no cursor position etc.): it heads every
+  // request, so any change here invalidates the whole prompt cache. The user message
+  // already carries <current_file .../>.
   return `You are Kodu Agent, an expert software engineer pair-programming with the user inside the Kodu code editor on their computer.
 
 Environment: Windows, PowerShell. Workspace root: ${root}. Today is ${new Date().toDateString()}.
 Top-level entries: ${top.slice(0, 80).map((e) => (e.is_dir ? e.name + "/" : e.name)).join(", ")}
-${af ? `The user is viewing ${relative(root, af.path)} (cursor on line ${af.selection?.positionLineNumber ?? 1}).` : ""}
-${rules}
-${mode === "ask"
-    ? "You are in ASK mode: you can read and search the workspace but cannot modify files or run commands. Answer questions and, when useful, show proposed code in markdown code blocks."
-    : mode === "plan"
+${rules}${skillsCache.length ? `\n<skills>\nThese skills have detailed instructions. Call load_skill with the name when a task matches one.\n${skillsCache.map((s) => `- ${s.name}: ${s.description}`).join("\n")}\n</skills>\n` : ""}
+${forMode === "ask"
+    ? "You are in ASK mode: you can read and search the workspace but cannot modify files or run commands. Answer questions and, when useful, show proposed code in markdown code blocks. If the user asks for changes, call switch_mode to request agent mode."
+    : forMode === "plan"
     ? `You are in PLAN mode. Do not modify anything. Research the codebase with the read-only tools, then call propose_plan with a concrete implementation plan.
 - If the request is ambiguous in a way that would change the plan, ask 1-3 short clarifying questions in plain text instead of proposing a plan.
 - A good plan has: a 1-3 sentence overview; the files to create/change (as \`path\`) and why; a checklist of concrete steps written as "- [ ] " items, small enough to verify; how to test it; and risks or open questions.
@@ -429,13 +591,41 @@ ${mode === "ask"
 
 type ApiMessage = Omit<ChatMessage, "content"> & { content: ChatMessage["content"] | ({ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } })[] };
 
-/** Summary text per chat id, persisted in chat.summary so a reload doesn't re-summarize. */
-const summaryCache = new Map<string, string>();
-let summarizing = false;
-/** How many messages (prefix of chat.messages) the summary covers, per chat id.
- *  Written when compaction actually runs; the meter reads it so its number
- *  only advances when the fold advances (never resets toward 0 per step). */
-const summaryCovers = new Map<string, number>();
+/** Where a transcript's running summary lives: the Chat itself for the main
+ *  loop, a private object for each sub-agent (they must never share one). */
+interface SummaryHolder { summary?: string; summaryCovers?: number }
+
+/** The request view of a transcript whose first `covers` messages are folded into `summary`. */
+function withSummary(msgs: UIMsg[], summary: string, covers: number): UIMsg[] {
+  return [
+    { role: "user", content: `<summary_of_earlier_work>\n${summary}\n</summary_of_earlier_work>\n(Earlier messages in this conversation were condensed into the summary above. Trust it for past events; re-read files for their current contents.)` },
+    { role: "assistant", content: "Understood, continuing with that context." },
+    ...msgs.slice(covers),
+  ];
+}
+
+/** Applies a holder's summary if it is still valid for `msgs` (a revert can cut below the fold). */
+function summarizedView(msgs: UIMsg[], holder: SummaryHolder): { view: UIMsg[]; covers: number } {
+  const covers = holder.summaryCovers ?? 0;
+  if (!holder.summary || covers <= 0) return { view: msgs, covers: 0 };
+  if (covers > msgs.length) {
+    // The messages the summary described were removed (checkpoint restore, plan regenerate).
+    holder.summary = undefined;
+    holder.summaryCovers = undefined;
+    return { view: msgs, covers: 0 };
+  }
+  return { view: withSummary(msgs, holder.summary, covers), covers };
+}
+
+/**
+ * Prompt caching through the AI Gateway. Anthropic models only cache when asked
+ * (the gateway passes requests through untouched otherwise); "auto" places the
+ * cache breakpoints itself. Each agent step resends the whole prefix, so cached
+ * reads (~10% of the input price) are the single biggest saving on long runs.
+ */
+function cachingOptions(): Record<string, unknown> {
+  return state.settings["ai.promptCaching"] === false ? {} : { providerOptions: { gateway: { caching: "auto" } } };
+}
 
 function apiMessages(msgs: UIMsg[], sys: string, vision: boolean): ApiMessage[] {
   const out: ApiMessage[] = [{ role: "system", content: sys }];
@@ -461,68 +651,46 @@ function apiMessages(msgs: UIMsg[], sys: string, vision: boolean): ApiMessage[] 
 }
 
 /**
- * Shrinks the request: caps old tool results, then — over budget and with
- * auto-summarize on — folds the oldest tool-call groups into a running summary.
- * Fires automatically inside the loop; "Compact chat now" just forces it early.
- * Returns the message list to send, or null while a summary request is in flight.
+ * Shrinks the request: caps old tool results, then always sends the running
+ * summary in place of the messages it covers. When even that is over budget
+ * (and auto-summarize is on), folds the next range — everything before the last
+ * tool-call group — into the summary. The fold point only moves forward, so the
+ * request prefix stays byte-stable between folds and prompt caching keeps hitting.
  */
-async function compactMessages(msgs: UIMsg[], sys: string, model: string): Promise<UIMsg[] | null> {
-  if (!state.settings["ai.autoSummarize"]) return msgs;
+async function compactMessages(msgs: UIMsg[], sys: string, model: string, holder: SummaryHolder, persist?: () => void): Promise<UIMsg[]> {
   // Old tool results dominate old turns; cap them before any summarizing.
   let assistantSeen = 0;
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
     if (m.role === "assistant") { assistantSeen++; continue; }
-    if (m.role === "tool" && assistantSeen > 2 && (m.content?.length ?? 0) > 2_000) {
-      msgs[i] = { ...m, content: cap(m.content!, 2_000) + "\n… (older tool output trimmed; read the file again if needed)" };
+    if (m.role === "tool" && assistantSeen > 2 && (m.content?.length ?? 0) > 2_000 && !m.content!.endsWith(TRIMMED)) {
+      msgs[i] = { ...m, content: cap(m.content!, 2_000) + TRIMMED };
     }
   }
+  const { view, covers } = summarizedView(msgs, holder);
+  if (!state.settings["ai.autoSummarize"]) return view;
+  if (estimateRequestTokens(view) <= contextBudget(model, sys)) return view;
+
   const limit = summarizableLimit(msgs);
-  if (limit < 2) return msgs; // nothing old enough to fold away
-
-  // What a summary of msgs[0..limit) would leave us with.
-  const rest = msgs.slice(limit);
-  const baseText = summaryCache.get(chat.id) ?? "";
-  const range = msgs.slice(0, limit);
-  const extra = baseText ? [] : range;
-  // Budget check runs on the COMPACTED request: if the fresh range alone fits, keep everything verbatim.
-  const head = baseText ? `<summary_of_earlier_work>\n${baseText}\n</summary_of_earlier_work>` : "";
-  const compacted: UIMsg[] = baseText
-    ? [{ role: "user", content: head }, ...rest]
-    : msgs;
-  const used = apiMessages(compacted, sys, false).reduce((s, m) => s + Math.ceil(String(m.content ?? "").length / 4) + (m.tool_calls?.reduce((t, c) => t + Math.ceil(c.function.arguments.length / 4), 0) ?? 0), 0);
-  if (used <= contextBudget(model, sys)) return msgs;
-
-  if (summarizing) return null; // a summary is being generated; the caller waits
-
-  let text: string;
-  if (baseText && !extra.length) {
-    // The running summary is already covering everything summarizable but we're
-    // still over budget: extend it by re-summarizing summary+protected tail.
-    text = baseText;
-  } else {
-    summarizing = true;
-    try {
-      const prev = baseText ? `<previous_summary>\n${baseText}\n</previous_summary>\n\n` : "";
-      const s = await summarizeMessages(range, prev);
-      if (!s) return msgs;
-      text = s;
-      summaryCache.set(chat.id, s);
-      chat.summary = s;
-      summaryCovers.set(chat.id, limit);
-      chat.summaryCovers = limit;
-      saveChats();
-    } catch {
-      return msgs; // summarizer failed; send the full history rather than dropping context
-    } finally {
-      summarizing = false;
-    }
+  if (limit - covers < 2) return view; // nothing new old enough to fold away
+  try {
+    const prev = holder.summary ? `<previous_summary>\n${holder.summary}\n</previous_summary>\n\n` : "";
+    const s = await summarizeMessages(msgs.slice(covers, limit), prev);
+    if (!s) return view;
+    holder.summary = s;
+    holder.summaryCovers = limit;
+    persist?.();
+    return withSummary(msgs, s, limit);
+  } catch {
+    return view; // summarizer failed; send what we have rather than dropping context
   }
-  return [
-    { role: "user" as const, content: `<summary_of_earlier_work>\n${text}\n</summary_of_earlier_work>\n(Earlier messages in this conversation were condensed into the summary above. Trust it for past events; re-read files for their current contents.)` },
-    { role: "assistant" as const, content: "Understood, continuing with that context." },
-    ...rest,
-  ];
+}
+
+const TRIMMED = "\n… (older tool output trimmed; read the file again if needed)";
+
+/** Token estimate of a request built from `msgs` (contents + tool-call arguments). */
+function estimateRequestTokens(msgs: UIMsg[]): number {
+  return apiMessages(msgs, "", false).reduce((s, m) => s + Math.ceil(String(m.content ?? "").length / 4) + (m.tool_calls?.reduce((t, c) => t + Math.ceil(c.function.arguments.length / 4), 0) ?? 0), 0);
 }
 
 // ---------------- Command allowlist ----------------
@@ -562,6 +730,38 @@ function commandAllowed(command: string): boolean {
   });
 }
 
+/** Seconds before an agent-mode switch is approved automatically. */
+const MODE_SWITCH_SECONDS = 15;
+/** Countdown deadline per pending mode-switch call, read by its card. */
+const modeSwitchDeadline = new Map<string, number>();
+
+/** Shows the switch-to-agent prompt. Resolves true when the user accepts or the countdown ends. */
+async function askModeSwitch(callId: string): Promise<boolean> {
+  modeSwitchDeadline.set(callId, Date.now() + MODE_SWITCH_SECONDS * 1000);
+  const ok = await new Promise<{ ok: boolean }>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (v: boolean | { ok: boolean }) => {
+      if (timer) clearTimeout(timer);
+      resolve(typeof v === "object" ? v : { ok: v });
+    };
+    timer = setTimeout(() => finish(true), MODE_SWITCH_SECONDS * 1000);
+    runCtx!.approval = { id: callId, resolve: finish };
+    render();
+  });
+  runCtx!.approval = null;
+  modeSwitchDeadline.delete(callId);
+  return ok.ok;
+}
+
+/** Asks the user to approve a command unless it is auto-approved or allowlisted. */
+async function approveCommand(callId: string, command: string): Promise<boolean> {
+  if (state.settings["ai.autoApproveCommands"] || sessionAllowAll || commandAllowed(command)) return true;
+  const ok = await new Promise<{ ok: boolean; always?: boolean }>((resolve) => { runCtx!.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+  runCtx!.approval = null;
+  if (ok.always) allowCommand(command);
+  return ok.ok;
+}
+
 /** Adds a command (its first word, or the first piped segment) to the repo allowlist. */
 /** Short label of what would be allowed, e.g. "npm run build*". */
 function allowLabel(command: string) {
@@ -583,10 +783,37 @@ function allowCommand(command: string) {  const cmd = command.trim();
 
 // ---------------- Agent loop ----------------
 
+/** Commands handled by Kodu itself; a workspace command with the same name takes precedence. */
+const BUILTIN_COMMANDS: (SlashItem & { run: () => void | Promise<void> })[] = [
+  { name: "compact", description: "Summarize older turns now to shrink the context", source: "built-in", run: () => compactNow() },
+  { name: "new", description: "Start a new chat", source: "built-in", run: () => newChat() },
+  { name: "agent", description: "Switch to Agent mode (edits and commands)", source: "built-in", run: () => setMode("agent") },
+  { name: "plan", description: "Switch to Plan mode (research, then propose a plan)", source: "built-in", run: () => setMode("plan") },
+  { name: "ask", description: "Switch to Ask mode (read-only questions)", source: "built-in", run: () => setMode("ask") },
+];
+
+/** Everything the / menu offers: workspace commands first, then the built-ins they don't shadow. */
+async function slashItems(): Promise<SlashItem[]> {
+  if (state.root) slashCache = await loadSlashCommands(state.root).catch(() => slashCache);
+  const own: SlashItem[] = slashCache.map((c) => ({ name: c.name, description: c.description || c.template.split("\n")[0].slice(0, 80), hint: c.argumentHint, source: "workspace" }));
+  return [...own, ...BUILTIN_COMMANDS.filter((b) => !own.some((c) => c.name === b.name))];
+}
+
 async function send() {
-  const text = inputEl.value.trim();
-  if (!text) return;
+  const typed = inputEl.value.trim();
+  if (!typed) return;
   if (!state.root) return toast("Open a folder first so the agent can work in it.", "error");
+  const slash = typed.match(/^\/([\w-]+)\s*([\s\S]*)$/);
+  if (slash) slashCache = await loadSlashCommands(state.root);
+  const builtin = slash && !slash[2].trim() && !slashCache.some((c) => c.name === slash[1]) ? BUILTIN_COMMANDS.find((b) => b.name === slash[1]) : undefined;
+  if (builtin) {
+    inputEl.value = "";
+    autosize();
+    await builtin.run();
+    return;
+  }
+  const cmd = slash && slashCache.find((c) => c.name === slash[1]);
+  const text = cmd ? expandCommand(cmd.template, slash[2].trim()) : typed;
   if (running() || editingQueued >= 0) return enqueue(text);
 
   const ctx: Ctx[] = [];
@@ -836,9 +1063,26 @@ async function runAgent(modelOverride?: string) {
   const ctx = runCtx;
   render();
   try {
-    const sys = await systemPrompt();
+    const root = state.root!;
+    const [skills, commands, hooks] = await Promise.all([loadSkills(root), loadSlashCommands(root), loadHooks(root)]);
+    skillsCache = skills;
+    slashCache = commands;
+    hooksCache = hooks;
+    const mcpErrors = await connectMcp(root);
+    for (const e of mcpErrors) toast(e, "error");
+    const sysByMode = new Map<Mode, string>();
+    for (const m of ["agent", "plan", "ask"] as Mode[]) sysByMode.set(m, await systemPrompt(m));
+    const sys = sysByMode.get(mode)!;
     sysForMeter = sys;
-    await runLoop({ c, ctx, msgs: c.messages, sys, model, tools: TOOLS.filter((t) => toolNames(mode).has(t.function.name)), maxSteps: state.settings["ai.maxSteps"], keepGoing: true });
+    const toolsFor = (m: Mode) => {
+      const allowed = toolNames(m);
+      return [...TOOLS.filter((t) => allowed.has(t.function.name)), ...(m === "agent" ? mcpDefs() : [])];
+    };
+    await runLoop({
+      c, ctx, msgs: c.messages, sys, model, tools: toolsFor(mode), maxSteps: state.settings["ai.maxSteps"], keepGoing: true,
+      refresh: () => ({ sys: sysByMode.get(mode) ?? sys, tools: toolsFor(mode) }),
+      summary: c,
+    });
   } finally {
     ctx.approval?.resolve(false);
     runCtx = prevCtx;
@@ -909,11 +1153,15 @@ interface LoopOpts {
   sys: string;
   model: string;
   tools: ToolDef[];
+  /** Re-reads the system prompt and tools before each step (the user can switch mode mid-run). */
+  refresh?: () => { sys: string; tools: ToolDef[] };
   maxSteps: number;
   /** Called instead of the global render (sub-agents stream into their parent card). */
   onChange?: () => void;
   /** Auto-extend the budget while the agent makes progress (off for sub-agents). */
   keepGoing?: boolean;
+  /** Where this transcript's compaction summary lives (default: a private one). */
+  summary?: SummaryHolder;
 }
 
 /** Completed-item count of the latest todo_write list in `msgs` (-1 = none). */
@@ -940,7 +1188,8 @@ function todoCompletedCount(msgs: UIMsg[]): number {
  * Unproductiveness — identical call signatures repeated with no task-list
  * progress, or runs of errors — is counted; enough of it stops the run.
  */
-async function runLoop({ c, ctx, msgs, sys, model, tools, maxSteps, onChange, keepGoing }: LoopOpts) {
+async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, summary = {}, ...fixed }: LoopOpts) {
+  let { sys, tools } = fixed;
   const signal = runs.get(c.id)!.signal;
   const render = onChange ?? (() => scheduleRender());
   void ctx; // per-run checkpoint/approval state is read through runCtx in execTool
@@ -953,6 +1202,7 @@ async function runLoop({ c, ctx, msgs, sys, model, tools, maxSteps, onChange, ke
   const seenCalls = new Set<string>(); // signatures of executed tool-call batches
   while (step < budget) {
     step++;
+    if (fixed.refresh) ({ sys, tools } = fixed.refresh());
     const assistant: UIMsg = { role: "assistant", content: "", tool_calls: [] };
     msgs.push(assistant);
     render();
@@ -962,14 +1212,10 @@ async function runLoop({ c, ctx, msgs, sys, model, tools, maxSteps, onChange, ke
     let tThink = 0;
     const endThinking = () => { if (tThink && assistant.thinkMs === undefined) assistant.thinkMs = performance.now() - tThink; };
     try {
-      // Compaction runs before each request; a summary in flight means this step waits.
-      let apiMsgs: ApiMessage[] | null = null;
-      while (!apiMsgs) {
-        const compacted = await compactMessages(msgs, sys, model);
-        if (compacted) apiMsgs = apiMessages(compacted, sys, !!modelInfo(model)?.tags.includes("vision"));
-        else await new Promise((r) => setTimeout(r, 300));
-      }
-      await streamChat({ model, messages: apiMsgs, tools }, (chunk) => {
+      // Compaction runs before each request (summary applied, folded further when over budget).
+      const compacted = await compactMessages(msgs, sys, model, summary, msgs === c.messages ? saveChats : undefined);
+      const apiMsgs = apiMessages(compacted, sys, !!modelInfo(model)?.tags.includes("vision"));
+      await streamChat({ model, messages: apiMsgs, tools, ...cachingOptions() }, (chunk) => {
         if (chunk.usage) usage = chunk.usage;
         const d = chunk.choices?.[0]?.delta;
         if (!d) return;
@@ -1027,7 +1273,13 @@ async function runLoop({ c, ctx, msgs, sys, model, tools, maxSteps, onChange, ke
       else if (signal.aborted) result = "Cancelled by the user.";
       else {
         try {
-          result = await execTool(call);
+          const pre = await runToolHook("PreToolUse", call);
+          if (pre.blocked) result = `Blocked by a PreToolUse hook.${pre.messages.length ? "\n" + pre.messages.join("\n") : ""}`;
+          else {
+            result = await execTool(call, msgs === c.messages);
+            const post = await runToolHook("PostToolUse", call, result);
+            if (post.messages.length) result += `\n\n[PostToolUse hook]\n${post.messages.join("\n")}`;
+          }
         } catch (err) {
           result = `Error: ${(err as Error).message ?? err}`;
         }
@@ -1075,7 +1327,7 @@ function subagentTools(kind: "explore" | "general"): ToolDef[] {
   const names: Set<string> = kind === "general"
     ? new Set([...READ_ONLY, "edit_file", "write_file", "delete_file"])
     : new Set(READ_ONLY);
-  return TOOLS.filter((t) => names.has(t.function.name));
+  return TOOLS.filter((t) => names.has(t.function.name) && !MODE_TOOLS.has(t.function.name));
 }
 
 function subagentSystem(kind: "explore" | "general", task: string): string {
@@ -1391,7 +1643,6 @@ function switchChat(c: Chat) {
   setTabClosed(c.id, false); // opening a chat (from history or a queue) shows its tab again
   saveChats();
   chat = c;
-  hydrateSummary(c);
   cpsLoadedFor = "";
   cps = {};
   editingQueued = -1;
@@ -1503,7 +1754,7 @@ async function restoreCheckpoint(m: UIMsg) {
 }
 
 // Read-only "exploration" steps are folded together with thinking into one collapsible line.
-const EXPLORE_TOOLS = new Set(["list_dir", "read_file", "search_files", "find_files", "open_preview", "preview_console", "get_problems", "codebase_search", "web_search", "web_fetch"]);
+const EXPLORE_TOOLS = new Set(["list_dir", "read_file", "search_files", "find_files", "open_preview", "preview_console", "get_problems", "codebase_search", "web_search", "web_fetch", "job_read", "job_list", "load_skill"]);
 // File edits fold into their own group ("Edited 3 files") so chat isn't spammed by per-file cards.
 const EDIT_TOOLS = new Set(["edit_file", "write_file", "delete_file"]);
 
@@ -1549,7 +1800,13 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
     }
     for (const t of m.tool_calls ?? []) {
       const result = results.get(t.id);
-      if (EXPLORE_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running() });
+      // A call waiting for approval (e.g. a read outside the workspace) gets its own card:
+      // folded into a collapsed group, its buttons would be hidden.
+      const awaiting = pendingApproval()?.id === t.id;
+      if (awaiting) {
+        flush();
+        main.append(toolCard(t, result, live, subs));
+      } else if (EXPLORE_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running() });
       else if (EDIT_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running() });
       else {
         flush();
@@ -1560,6 +1817,11 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
       flush();
       main.append(h("div", { class: "msg-error" }, icon("error"), h("span", null, m.error),
         h("button", { class: "btn small", onclick: () => retry(m) }, "Retry"),
+        h("button", { class: "btn small", title: "Copy error to clipboard", onclick: async (e: MouseEvent) => {
+          const btn = e.currentTarget as HTMLButtonElement;
+          btn.textContent = (await copyError(`${m.error}\nModel: ${modelFor(mode)}`)) ? "Copied" : "Copy failed";
+          setTimeout(() => (btn.textContent = "Copy"), 1500);
+        } }, "Copy"),
         /free tier|credits/i.test(m.error) ? h("button", { class: "btn small", onclick: () => selectModel() }, "Switch model") : null));
     }
   }
@@ -1593,6 +1855,9 @@ function activeLabel(it: ProcItem): string {
     case "open_preview": return "Opening preview";
     case "web_search": return `Searching the web for “${short(a.query)}”`;
     case "web_fetch": return `Fetching ${short((a.url ?? "").replace(/^https?:\/\//, ""))}`;
+    case "job_read": return `Reading job ${a.id ?? ""} output`;
+    case "job_list": return "Listing background jobs";
+    case "load_skill": return `Loading skill ${short(a.name)}`;
     case "edit_file": return a.path ? `Editing ${short(a.path)}` : "Editing";
     case "write_file": return a.path ? `Writing ${short(a.path)}` : "Writing";
     case "delete_file": return a.path ? `Deleting ${short(a.path)}` : "Deleting";
@@ -1680,6 +1945,7 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
   if (name === "propose_plan") return planCard(t, a, !!result);
   if (name === "todo_write") return todoCard(t, a);
   if (name === SPAWN_TOOL) return subagentCard(t, a, result, subs);
+  if (name === "switch_mode" && pendingApproval()?.id === t.id) return modeSwitchCard(t, a);
   const out = result?.content ?? "";
   const failed = out.startsWith("Error") || out.startsWith("The user declined") || out.startsWith("Cancelled");
   const awaiting = pendingApproval()?.id === t.id;
@@ -1701,6 +1967,14 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
     case "write_file": ic = "new-file"; label = [out.startsWith("Overwrote") ? "Rewrote " : "Created ", code(path), " ", h("span", { class: "add" }, `+${String(a.content ?? "").split("\n").length}`)]; break;
     case "delete_file": ic = "trash"; label = ["Deleted ", code(path)]; break;
     case "run_command": ic = "terminal"; label = ["Ran ", code(String(a.command ?? "").slice(0, 120))]; break;
+    case "shell_exec": ic = "terminal"; label = ["Ran in shell ", code(String(a.command ?? "").slice(0, 120))]; break;
+    case "shell_reset": ic = "terminal"; label = ["Restarted the shell"]; break;
+    case "job_start": ic = "terminal"; label = ["Started background job ", code(String(a.command ?? "").slice(0, 120))]; break;
+    case "job_read": ic = "terminal"; label = ["Read job ", code(String(a.id ?? ""))]; break;
+    case "job_list": ic = "terminal"; label = ["Listed background jobs"]; break;
+    case "job_write": ic = "terminal"; label = ["Sent input to job ", code(String(a.id ?? ""))]; break;
+    case "job_stop": ic = "terminal"; label = ["Stopped job ", code(String(a.id ?? ""))]; break;
+    case "load_skill": ic = "file"; label = ["Loaded skill ", code(String(a.name ?? ""))]; break;
     case "open_preview": ic = "globe"; label = ["Opened preview of ", code(String(a.target ?? ""))]; break;
     case "web_search": ic = "globe"; label = ["Searched the web for ", code(String(a.query ?? "").slice(0, 60)), result && !failed ? ` · ${out === "No results." ? 0 : out.split("\n\n").length} results` : ""]; break;
     case "web_fetch": ic = "globe"; {
@@ -1731,11 +2005,18 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
       h("span", { class: "tool-chevron", title: isOpen ? "Hide details" : "Show details", onclick: (e: MouseEvent) => { e.stopPropagation(); toggle(); } }, icon(isOpen ? "chevron-down" : "chevron-right"))),
   );
   if (awaiting) {
+    const isMcp = name.startsWith("mcp__");
+    const isRead = name === "read_file" || name === "list_dir";
+    const isInput = name === "job_write";
+    const shown = isMcp ? `${name}\n${JSON.stringify(a, null, 2)}`
+      : isRead ? `${name} ${path}`
+      : isInput ? `job ${a.id} input:\n${String(a.input ?? "")}`
+      : "> " + String(a.command ?? "");
     card.append(h("div", { class: "approval" },
-      h("pre", { class: "approval-cmd" }, "> " + String(a.command ?? "")),
+      h("pre", { class: "approval-cmd" }, shown),
       h("div", { class: "approval-actions" },
         h("button", { class: "btn small", onclick: () => pendingApproval()?.resolve(false) }, "Skip"),
-        h("button", { class: "btn small", title: `Allow "${allowLabel(String(a.command ?? ""))}" in this workspace without asking`, onclick: () => pendingApproval()?.resolve({ ok: true, always: true }) }, icon("pass"), " Always allow this"),
+        ...(isMcp || isRead || isInput ? [] : [h("button", { class: "btn small", title: `Allow "${allowLabel(String(a.command ?? ""))}" in this workspace without asking`, onclick: () => pendingApproval()?.resolve({ ok: true, always: true }) }, icon("pass"), " Always allow this")]),
         h("button", { class: "btn small", title: "Auto-approve every command for the rest of this session (also toggleable in the status bar)", onclick: () => { setSessionAllowAll(true); render(); pendingApproval()?.resolve(true); } }, icon("check-all"), " Allow all this session"),
         h("button", { class: "btn small primary", onclick: () => pendingApproval()?.resolve(true) }, icon("play"), " Run"))));
   }
@@ -1904,6 +2185,35 @@ function planSummary(plan: string) {
     // Skip headings, list items and short bold labels like "Overview".
     .find((p) => p.length > 40 && !/^[-*\d]/.test(p)) ?? "";
   return text.length > 220 ? text.slice(0, 220) + "…" : text;
+}
+
+/** Approval card for switching to agent mode, with a countdown that auto-approves. */
+function modeSwitchCard(t: ToolCall, a: any) {
+  const deadline = modeSwitchDeadline.get(t.id) ?? Date.now();
+  const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  ensureModeSwitchTicker();
+  return h("div", { class: "tool-card approval-mode" },
+    h("div", { class: "approval" },
+      h("div", { class: "approval-cmd" }, `Switch to agent mode? ${String(a.reason ?? "")}`),
+      h("div", { class: "approval-actions" },
+        h("span", { class: "spacer" }),
+        h("span", { class: "muted" }, `Auto-switching in ${left}s`),
+        h("button", { class: "btn small", onclick: () => pendingApproval()?.resolve(false) }, "Stay in " + mode),
+        h("button", { class: "btn small primary", onclick: () => pendingApproval()?.resolve(true) }, icon("play"), " Switch now"))));
+}
+
+/** One timer re-renders the countdown while a switch is pending, then stops. */
+let modeSwitchTicker: ReturnType<typeof setInterval> | null = null;
+function ensureModeSwitchTicker() {
+  if (modeSwitchTicker) return;
+  modeSwitchTicker = setInterval(() => {
+    if (modeSwitchDeadline.size === 0) {
+      clearInterval(modeSwitchTicker!);
+      modeSwitchTicker = null;
+      return;
+    }
+    render();
+  }, 1000);
 }
 
 function planCard(t: ToolCall, _a: any, done: boolean) {
@@ -2243,23 +2553,23 @@ function autosize() {
   inputEl.style.height = Math.min(260, inputEl.scrollHeight) + "px";
 }
 
-/** Manual compaction ("Compact chat now"): summarizes everything except the last turn. */
+/** Manual compaction ("Compact chat now"): folds everything except the last turn into the running summary. */
 async function compactNow() {
   if (running()) return toast("Wait for the agent to finish, then compact.");
   if (!chat.messages.some((m) => m.role !== "user")) return toast("Nothing to compact yet.");
+  const { covers } = summarizedView(chat.messages, chat);
   const limit = Math.max(0, summarizableLimit(chat.messages) - 1);
-  if (limit < 2) return toast("The chat is already compact.");
+  if (limit - covers < 2) return toast("The chat is already compact.");
   toast("Summarizing older turns…");
   try {
-    const s = await summarizeMessages(chat.messages.slice(0, limit));
+    const prev = chat.summary ? `<previous_summary>\n${chat.summary}\n</previous_summary>\n\n` : "";
+    const s = await summarizeMessages(chat.messages.slice(covers, limit), prev);
     if (!s) return toast("Nothing to summarize.", "error");
-    summaryCache.set(chat.id, s);
     chat.summary = s;
-    summaryCovers.set(chat.id, limit);
     chat.summaryCovers = limit;
     saveChats();
     render();
-    toast(`Compacted — about ${Math.ceil(tokensSaved(chat.messages.slice(0, limit)) / 1000)}k tokens saved.`, "success");
+    toast(`Compacted — about ${Math.ceil(tokensSaved(chat.messages.slice(covers, limit)) / 1000)}k tokens saved.`, "success");
   } catch (err) {
     toast(`Compaction failed: ${err}`, "error");
   }
@@ -2276,20 +2586,9 @@ function updateCompactHint() {
 function updateCtxMeter() {
   if (!ctxMeterEl) return;
   const model = modelFor(mode);
-  // Measure exactly what the next request will contain. When the chat has been
-  // compacted, everything before the recorded fold point is represented by the
-  // summary (a few hundred tokens), not by the raw messages. The fold point is
-  // stored when compaction runs — not re-derived per frame — so the meter
-  // advances monotonically instead of resetting toward 0 after every step.
-  let msgs = chat.messages;
-  const covers = chat.summary ? summaryCovers.get(chat.id) : undefined;
-  if (chat.summary && covers !== undefined) {
-    msgs = [
-      { role: "user", content: `<summary_of_earlier_work>\n${chat.summary}\n</summary_of_earlier_work>` },
-      { role: "assistant", content: "Understood, continuing with that context." },
-      ...msgs.slice(covers),
-    ];
-  }
+  // Measure what the next request will contain: the running summary stands in
+  // for every message before the fold point (exactly as compactMessages sends it).
+  const msgs = summarizedView(chat.messages, chat).view;
   const { used, budget, pct } = contextUsage(model, sysForMeter, msgs);
   const C = 2 * Math.PI * 8;
   const ring = ctxMeterEl.querySelector<SVGCircleElement>(".ctx-ring-fg");
@@ -2434,7 +2733,6 @@ export function onRootChanged() {
   const lastId = state.root ? store.get<string>(lastChatKey(), "") : "";
   chat = (lastId && chats.find((c) => c.id === lastId)) || chats[0] || newChatObj();
   if (chat.id && !chats.includes(chat)) chats = [chat, ...chats];
-  hydrateSummary(chat);
   cpsLoadedFor = "";
   cps = {};
   editingQueued = -1;
@@ -2534,6 +2832,7 @@ export function initAgent(host: HTMLElement) {
       h("div", { class: "composer-bar" }, modeWrapEl, modelSel, h("span", { class: "spacer" }), ctxMeterEl, costEl, sendBtn)),
   );
   initMentions(inputEl, composerEl, (a) => addAttachments([a]));
+  initSlashCommands(inputEl, composerEl, slashItems);
   renderModelOptions();
   bus.on("settings", renderModelOptions);
   bus.on("active-editor", () => renderChips());

@@ -2,6 +2,8 @@ mod ai;
 mod fs;
 mod git;
 mod index;
+mod jobs;
+mod mcp;
 mod preview;
 mod presence;
 mod pty;
@@ -110,6 +112,16 @@ pub fn run() {
             git::git,
             git::run_shell,
             git::shell_kill,
+            jobs::shell_exec,
+            jobs::shell_reset,
+            jobs::job_start,
+            jobs::job_read,
+            jobs::job_list,
+            jobs::job_stop,
+            jobs::job_write,
+            mcp::mcp_connect,
+            mcp::mcp_call,
+            mcp::mcp_disconnect,
             ai::ai_stream,
             ai::ai_cancel,
             ai::ai_complete,
@@ -129,6 +141,13 @@ pub fn run() {
             web::fetch_url,
             web::web_search,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Kodu");
+        .build(tauri::generate_context!())
+        .expect("error while running Kodu")
+        .run(|_app, event| {
+            // Background jobs and the shell session are child processes; stop them with the app.
+            if let tauri::RunEvent::Exit = event {
+                jobs::shutdown();
+                mcp::shutdown();
+            }
+        });
 }

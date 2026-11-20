@@ -446,3 +446,100 @@ export function initMentions(input: HTMLTextAreaElement, host: HTMLElement, onPi
   }, true);
 }
 
+
+// ---------------- / commands ----------------
+
+export interface SlashItem {
+  name: string;
+  description: string;
+  /** Placeholder for the arguments, shown after the name. */
+  hint?: string;
+  /** "built-in" or where the command file lives. */
+  source: string;
+}
+
+/**
+ * Suggestion list for "/" commands, shown while the message starts with "/name".
+ * Picking one inserts "/name " so arguments can follow; Enter then sends it.
+ */
+export function initSlashCommands(input: HTMLTextAreaElement, host: HTMLElement, list: () => Promise<SlashItem[]>) {
+  const popup = h("div", { class: "mention-popup slash-popup hidden" });
+  host.append(popup);
+  let items: SlashItem[] = [];
+  let sel = 0;
+  let open = false;
+  let seq = 0;
+
+  const close = () => { open = false; popup.classList.add("hidden"); };
+  /** The command being typed: only at the very start of the message, before any space. */
+  const query = () => input.value.slice(0, input.selectionStart).match(/^\/([\w-]*)$/)?.[1] ?? null;
+
+  async function update() {
+    const q = query();
+    if (q === null) return close();
+    const my = ++seq;
+    const all = await list();
+    if (my !== seq) return;
+    const lq = q.toLowerCase();
+    items = (lq
+      ? all.map((c) => ({ c, score: c.name.toLowerCase().startsWith(lq) ? 1000 - c.name.length : fuzzyScore(lq, c.name) }))
+          .filter((x) => x.score > 0).sort((a, b) => b.score - a.score).map((x) => x.c)
+      : all
+    ).slice(0, 50);
+    sel = 0;
+    open = true;
+    draw();
+  }
+
+  function draw() {
+    clear(popup);
+    popup.classList.remove("hidden");
+    popup.append(h("div", { class: "mention-head" }, "Commands", h("span", { class: "spacer" }),
+      h("span", { class: "muted" }, "↑↓ select · Enter/Tab insert · Esc close")));
+    if (!items.length) {
+      popup.append(h("div", { class: "mention-empty muted" }, "No matching commands. Add .md files to .kodu/commands or .claude/commands."));
+    }
+    items.forEach((c, i) => {
+      popup.append(h("div", { class: `mention-item ${i === sel ? "selected" : ""}`, title: c.description, onmousedown: (e: MouseEvent) => { e.preventDefault(); sel = i; choose(); } },
+        h("span", { class: "mention-name slash-name" }, "/" + c.name),
+        c.hint ? h("span", { class: "slash-hint muted" }, c.hint) : null,
+        h("span", { class: "mention-dir muted" }, c.description),
+        h("span", { class: "spacer" }),
+        h("span", { class: "slash-source muted" }, c.source)));
+    });
+    popup.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
+  }
+
+  function choose() {
+    const c = items[sel];
+    if (!c) return;
+    const end = input.selectionStart;
+    const text = `/${c.name} `;
+    input.value = text + input.value.slice(end).replace(/^\S*/, "").replace(/^ /, "");
+    input.setSelectionRange(text.length, text.length);
+    close();
+    input.dispatchEvent(new Event("input"));
+  }
+
+  input.addEventListener("input", () => void update());
+  input.addEventListener("click", () => void update());
+  input.addEventListener("blur", () => setTimeout(close, 150));
+  input.addEventListener("keydown", (e) => {
+    if (!open) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      sel = (sel + (e.key === "ArrowDown" ? 1 : -1) + items.length) % Math.max(1, items.length);
+      draw();
+    } else if (e.key === "Enter" || (e.key === "Tab" && !e.shiftKey)) {
+      if (!items.length) return close(); // let Enter send the text as typed
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      choose();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
+  }, true);
+}

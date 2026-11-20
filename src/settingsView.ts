@@ -212,6 +212,8 @@ function renderAI() {
     toggle("ai.autoApproveCommands", "Auto-approve commands", "or allowlist per repo from the approval dialog"),
     h("div", { class: "settings-section-title" }, "Context & compaction"),
     toggle("ai.autoSummarize", "Auto-summarize old turns"),
+    toggle("ai.promptCaching", "Prompt caching", "reuses the unchanged prompt prefix between agent steps (much cheaper input on Claude)"),
+    numInput("ai.contextMaxTokens", "Max prompt tokens", "compact once a request would exceed this, even on 1M-token models", 8000, 1000000),
     (() => {
       // The setting is a 0–1 fraction; a percent input is friendlier and avoids
       // the invalid min/max range a raw fraction input would need.

@@ -38,11 +38,48 @@ export function toast(message: string, kind: "info" | "error" | "success" = "inf
     toastHost = h("div", { class: "toasts" });
     document.body.append(toastHost);
   }
-  const t = h("div", { class: `toast ${kind}` }, icon(kind === "error" ? "error" : kind === "success" ? "pass" : "info"), h("span", null, message),
-    action ? h("button", { class: "btn small primary toast-action", onclick: (e: MouseEvent) => { e.stopPropagation(); t.remove(); action.run(); } }, action.label) : null);
+  // Errors get a copy button so the details can be pasted into a bug report or a chat.
+  const copyBtn = kind === "error"
+    ? h("button", { class: "toast-copy", title: "Copy error to clipboard", onclick: (e: MouseEvent) => {
+        e.stopPropagation();
+        void copyError(message).then((ok) => {
+          clear(copyBtn!);
+          copyBtn!.append(icon(ok ? "check" : "error"));
+          copyBtn!.title = ok ? "Copied" : "Copy failed";
+        });
+      } }, icon("copy"))
+    : null;
+  const t = h("div", { class: `toast ${kind}` }, icon(kind === "error" ? "error" : kind === "success" ? "pass" : "info"), h("span", { class: "toast-msg" }, message),
+    action ? h("button", { class: "btn small primary toast-action", onclick: (e: MouseEvent) => { e.stopPropagation(); t.remove(); action.run(); } }, action.label) : null,
+    copyBtn);
   t.onclick = () => t.remove();
   toastHost.append(t);
-  setTimeout(() => t.remove(), kind === "error" ? Math.max(ms, 8000) : ms);
+  // Auto-dismiss, but never while the pointer is on the toast (time to read it or click Copy).
+  let timer = 0;
+  const arm = () => { timer = window.setTimeout(() => t.remove(), kind === "error" ? Math.max(ms, 8000) : ms); };
+  t.addEventListener("mouseenter", () => clearTimeout(timer));
+  t.addEventListener("mouseleave", () => { clearTimeout(timer); timer = window.setTimeout(() => t.remove(), 2500); });
+  arm();
+}
+
+/** Copies an error with a timestamp header so it reads well when pasted elsewhere. */
+export async function copyError(message: string): Promise<boolean> {
+  const when = new Date().toLocaleString();
+  const text = `Kodu error (${when})\n${message}`;
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // The async clipboard API refuses when the document isn't focused; the legacy copy
+    // command still works from a click handler.
+    const ta = h("textarea", { style: "position:fixed;left:-9999px;top:0;opacity:0" }) as HTMLTextAreaElement;
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }
 }
 
 // ---- Modal input box (VS Code "quick input" style) ----

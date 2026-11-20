@@ -38,6 +38,11 @@ export interface Settings {
   "ai.autoSummarize": boolean;
   /** Fraction of the model's context window usable for prompt + history (0..1). */
   "ai.contextReserve": number;
+  /** Hard cap on prompt size (tokens) before compaction kicks in, whatever the model's window.
+   *  1M-token models would otherwise resend hundreds of thousands of tokens every step. */
+  "ai.contextMaxTokens": number;
+  /** Ask the AI Gateway to apply provider prompt caching (Anthropic needs it; ~90% off cached input). */
+  "ai.promptCaching": boolean;
   /** Model for sub-agent runs ("" = the current chat model). */
   "ai.subagentModel": string;
   /** Step cap for each sub-agent run. */
@@ -90,6 +95,8 @@ export const defaultSettings: Settings = {
   "ai.maxStepsCeiling": 200,
   "ai.autoSummarize": true,
   "ai.contextReserve": 0.6,
+  "ai.contextMaxTokens": 80_000,
+  "ai.promptCaching": true,
   "ai.subagentModel": "",
   "ai.subagentMaxSteps": 25,
   /** Semantic codebase index (opt-in: embedding the workspace costs tokens). */

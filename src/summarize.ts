@@ -9,12 +9,26 @@ export function estimateTokens(text: string) {
   return Math.ceil(text.length / 4);
 }
 
-/** Tokens we may spend on history: model context minus the prompt and the reply. */
-export function contextBudget(model: string, sys: string): number {
+/**
+ * Largest prompt (system + history) we let a request grow to before compacting.
+ * The model's window is NOT the right limit on its own: 1M-token models would
+ * otherwise resend ~500k tokens on every agent step (and Haiku-class pricing
+ * jumps above 100k-token prompts). `ai.contextMaxTokens` caps it absolutely.
+ */
+export function promptLimit(model: string): number {
   const info = modelInfo(model);
-  const context = info?.context ?? 128_000;
-  const maxOutput = info?.maxOutput ?? 8_000;
-  return Math.max(4_000, Math.floor(context * (state.settings["ai.contextReserve"] ?? 0.6)) - estimateTokens(sys) - maxOutput);
+  const context = info?.context || 128_000;
+  // Leave room for the reply inside the window (reply size is capped so a
+  // 128k max-output model doesn't eat the whole budget).
+  const reply = Math.min(info?.maxOutput || 8_000, 32_000);
+  const windowLimit = Math.floor(context * (state.settings["ai.contextReserve"] ?? 0.6)) - reply;
+  const cap = state.settings["ai.contextMaxTokens"] || 80_000;
+  return Math.max(8_000, Math.min(windowLimit, cap));
+}
+
+/** Tokens we may spend on history: the prompt limit minus the system prompt. */
+export function contextBudget(model: string, sys: string): number {
+  return Math.max(4_000, promptLimit(model) - estimateTokens(sys));
 }
 
 export interface SummableMsg {
@@ -100,12 +114,9 @@ export function estimateMessagesTokens(msgs: SummableMsg[]): number {
   }, 0);
 }
 
-/** Overall context usage: system prompt + history + room for the reply. */
+/** Overall context usage: system prompt + history, against the compaction limit. */
 export function contextUsage(model: string, sys: string, msgs: SummableMsg[]): { used: number; budget: number; pct: number } {
-  const info = modelInfo(model);
-  const context = info?.context ?? 128_000;
-  const sysTokens = estimateTokens(sys);
-  const used = sysTokens + estimateMessagesTokens(msgs);
-  const budget = Math.max(4_000, Math.floor(context * (state.settings["ai.contextReserve"] ?? 0.6)));
+  const used = estimateTokens(sys) + estimateMessagesTokens(msgs);
+  const budget = promptLimit(model);
   return { used, budget, pct: Math.min(100, Math.round((used / budget) * 100)) };
 }

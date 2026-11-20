@@ -740,3 +740,9 @@ body.dnd-active, body.dnd-active * { cursor: grabbing !important; user-select: n
 
 /* Window chrome is never text-selectable (stray selections can turn into drags). */
 .menubar, .tabs, .crumbs, .statusbar, .activity, .panel-header, .view-header, .chat-header, .diff-bar, .plan-bar, .md-bar, .preview-bar { user-select: none; -webkit-user-drag: none; }
+.slash-name { font-family: var(--font-mono, monospace); color: var(--fg-strong); }
+.slash-hint { font-family: var(--font-mono, monospace); font-size: 11.5px; flex: none; }
+.slash-source { font-size: 10.5px; flex: none; padding-left: 8px; }
+.toast-msg { white-space: pre-wrap; word-break: break-word; }
+.toast-copy { flex: none; align-self: flex-start; margin: -2px -4px 0 4px; padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; }
+.toast-copy:hover { background: var(--bg-hover); color: var(--fg-strong); }

@@ -97,7 +97,9 @@ function parseStatus(out: string) {
 export async function refreshGit() {
   if (!state.root) { gitState.isRepo = false; render(); return; }
   try {
-    const out = await g(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all"]);
+    // "-- ." scopes status to the workspace: opened inside a bigger repo (e.g. a home folder
+    // under git), git would otherwise enumerate every untracked file in that whole repo.
+    const out = await g(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all", "--", "."]);
     gitState.isRepo = true;
     parseStatus(out);
   } catch {
@@ -167,6 +169,9 @@ function render() {
   bodyEl.append(historySection());
 }
 
+/** Most change rows rendered per section. */
+const MAX_ROWS = 500;
+
 function section(id: string, title: string, items: Change[], kind: "staged" | "unstaged") {
   const collapsed = collapsedSections.has(id);
   const header = h("div", { class: "scm-section-header", onclick: () => { collapsed ? collapsedSections.delete(id) : collapsedSections.add(id); render(); } },
@@ -178,7 +183,15 @@ function section(id: string, title: string, items: Change[], kind: "staged" | "u
           iconButton("add", "Stage All", () => op(["add", "-A"]))),
     h("span", { class: "count-badge" }, String(items.length)));
   const list = h("div", { class: "scm-list" });
-  if (!collapsed) for (const c of items) list.append(changeRow(c, kind));
+  if (!collapsed) {
+    // Rows are full DOM nodes with icons and handlers; a repo with hundreds of thousands of
+    // untracked files froze the window for ~25s building them all. Show a bounded slice.
+    for (const c of items.slice(0, MAX_ROWS)) list.append(changeRow(c, kind));
+    if (items.length > MAX_ROWS) {
+      list.append(h("div", { class: "empty-view small" },
+        `…and ${(items.length - MAX_ROWS).toLocaleString()} more files (showing the first ${MAX_ROWS}). Consider a .gitignore.`));
+    }
+  }
   return h("div", { class: "scm-section" }, header, list);
 }
 
