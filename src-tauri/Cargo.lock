@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "kodu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "discord-rich-presence",
@@ -2236,6 +2236,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "tokio",
  "window-vibrancy",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

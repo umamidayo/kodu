@@ -112,7 +112,7 @@ Update signing uses a minisign key pair. The public key is in `tauri.conf.json`.
 
 ### Discord art assets
 
-`npm run discord-assets` renders `assets/discord/*.png` (512×512) from the logos in `assets/discord/logos/` and `src-tauri/icon.svg`. Upload them with the same file names under your Discord application → Rich Presence → Art Assets. After changing `src-tauri/icon.svg`, also run `npx tauri icon src-tauri/icon.svg` and delete the generated `android/` and `ios/` folders.
+`npm run discord-assets` renders `assets/discord/*.png` (512×512) from the logos in `assets/discord/logos/` and `src-tauri/icon.svg`, plus `cover.png` (1024×576) for the application's Rich Presence cover image. Upload the icons with the same file names under your Discord application → Rich Presence → Art Assets. After changing `src-tauri/icon.svg`, also run `npx tauri icon src-tauri/icon.svg` and delete the generated `android/` and `ios/` folders.
 
 ### Layout
 

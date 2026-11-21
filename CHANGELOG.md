@@ -2,6 +2,32 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.1.1] - 2026-11-21
+
+Quality-of-life improvements from other editors.
+
+### Explorer
+- **Keyboard navigation.** Ctrl+Right / Right expands a folder and Ctrl+Left / Left collapses it. On a file, Left jumps to its folder, and Ctrl+Left also collapses that folder. Ctrl+Shift+Left collapses everything. Home, End, Page Up and Page Down move the selection, Space previews a file, and typing letters jumps to a matching name.
+- **Follows the active file.** Switching tabs selects that file in the explorer and expands its folders. Turn it off in Settings → Editor.
+- **Cut, copy, paste and duplicate.** Ctrl+X, Ctrl+C and Ctrl+V work on files and folders, and the right-click menu has Duplicate. A pasted copy gets a free name like "notes copy.txt".
+
+### Editor & tabs
+- **Back and Forward** (Alt+Left / Alt+Right, or your mouse's side buttons) return to where you were before jumping to a definition, a search result or another file.
+- **Reopen a closed tab** with Ctrl+Shift+T, at the same scroll and cursor position.
+- **Alt+1…9** switches to a tab by its position.
+- The tab menu adds **Close to the Right**, **Close Saved** and **Keep Open**.
+- **Tidier saves.** Saving trims trailing spaces and ends the file with a newline, as one undoable step. Markdown is left alone, because trailing spaces mean a line break there. Both can be turned off in Settings → Editor.
+- **Status bar** shows the file's indentation and line endings (click to change or convert them). Click the language name to change the language mode.
+- **Every editor action in the command palette**, such as Sort Lines, Transform to Uppercase, Join Lines and Fold All, listed as "Editor: …".
+
+### Terminal
+- **Ctrl+click links.** URLs open in your browser, and file paths from error messages (like `src/app.ts:42:7` or `app.tsx(12,5)`) open in the editor at that line.
+
+### Fixes
+- The taskbar now always shows the current Kodu icon. Windows used to fall back to an old cached copy after an icon change.
+- Duplicating a file or folder in place no longer fails with "Can't copy a folder into itself".
+- Added a cover image for Discord Rich Presence.
+
 ## [0.1.0] - 2026-11-20
 
 The first public release.

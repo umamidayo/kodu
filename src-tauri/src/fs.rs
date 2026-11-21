@@ -101,9 +101,6 @@ pub fn copy_path(from: String, to: String) -> Result<String, String> {
     }
     let src = PathBuf::from(&from);
     let mut dest = PathBuf::from(&to);
-    if dest.starts_with(&src) {
-        return Err("Can't copy a folder into itself".into());
-    }
     let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = dest.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut n = 1;
@@ -111,6 +108,10 @@ pub fn copy_path(from: String, to: String) -> Result<String, String> {
         let suffix = if n == 1 { " copy".to_string() } else { format!(" copy {n}") };
         dest.set_file_name(format!("{stem}{suffix}{ext}"));
         n += 1;
+    }
+    // Checked after picking a free name: duplicating in place starts with dest == src.
+    if src.is_dir() && dest.starts_with(&src) {
+        return Err("Can't copy a folder into itself".into());
     }
     copy_rec(&src, &dest).map_err(|e| e.to_string())?;
     Ok(dest.to_string_lossy().into_owned())

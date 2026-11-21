@@ -2,7 +2,7 @@
 import { fs, join, relDir } from "./api";
 import { state, bus } from "./state";
 import { h, icon, clear, fuzzyScore } from "./ui";
-import { openFile, focusEditor } from "./editor";
+import { openFile, focusEditor, activeFile, editor } from "./editor";
 import { fileIconEl } from "./icons";
 
 export interface Command {
@@ -91,11 +91,24 @@ export function pick<T extends PickItem>(items: T[] | ((q: string) => T[]), opts
   });
 }
 
+/** Monaco's built-in editor actions (Sort Lines, Transform to Uppercase, Fold All, …) as palette commands. */
+function editorActions(): Command[] {
+  if (!activeFile()) return [];
+  const own = new Set(commands.map((c) => c.label.toLowerCase()));
+  return editor.getSupportedActions()
+    .filter((a) => a.label && !own.has(a.label.toLowerCase()))
+    .map((a) => ({ id: "monaco:" + a.id, label: `Editor: ${a.label}`, run: () => { focusEditor(); void a.run(); } }));
+}
+
 export async function showCommandPalette() {
-  const items = [...commands]
+  const extra = editorActions();
+  const all = [...commands, ...extra];
+  const isEditor = (c: Command) => c.id.startsWith("monaco:");
+  const items = all
     .sort((a, b) => {
       const ra = recentCommands.indexOf(a.id), rb = recentCommands.indexOf(b.id);
       if (ra !== rb) return (ra < 0 ? 999 : ra) - (rb < 0 ? 999 : rb);
+      if (isEditor(a) !== isEditor(b)) return isEditor(a) ? 1 : -1; // Kodu's own commands first
       return a.label.localeCompare(b.label);
     })
     .map((c) => ({ label: c.label, keybinding: c.keybinding, id: c.id }));
@@ -104,7 +117,7 @@ export async function showCommandPalette() {
   const prev = recentCommands.indexOf(chosen.id);
   if (prev >= 0) recentCommands.splice(prev, 1);
   recentCommands.unshift(chosen.id);
-  void commands.find((c) => c.id === chosen.id)?.run();
+  void all.find((c) => c.id === chosen.id)?.run();
 }
 
 export async function pickFile(placeholder = "Search files by name (append :line to go to a line)"): Promise<{ path: string; line?: number } | null> {

@@ -14,6 +14,12 @@ export interface Settings {
   minimap: boolean;
   autoSave: boolean;
   formatOnSave: boolean;
+  /** Remove spaces/tabs at line ends on save (never in Markdown, where they mean a line break). */
+  "files.trimTrailingWhitespace": boolean;
+  /** Make sure saved files end with a newline. */
+  "files.insertFinalNewline": boolean;
+  /** Select (and expand down to) the active file in the explorer. */
+  "explorer.autoReveal": boolean;
   /** Terminal profile id: "powershell", "pwsh", "cmd", "gitbash" or "wsl". */
   "terminal.defaultProfile": string;
   "terminal.fontSize": number;
@@ -73,6 +79,9 @@ export const defaultSettings: Settings = {
   minimap: true,
   autoSave: false,
   formatOnSave: false,
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+  "explorer.autoReveal": true,
   "terminal.defaultProfile": "powershell",
   "terminal.fontSize": 13,
   "ai.chatModel": "openai/gpt-5-mini",

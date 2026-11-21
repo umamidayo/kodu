@@ -1,6 +1,6 @@
 [package]
 name = "kodu"
-version = "0.1.0"
+version = "0.1.1"
 description = "Kodu - a fast, AI-native code editor"
 edition = "2021"
 
@@ -30,6 +30,9 @@ discord-rich-presence = "1.1.0"
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4.0"
 tauri-plugin-opener = "2.7.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

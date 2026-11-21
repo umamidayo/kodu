@@ -187,6 +187,10 @@ function renderEditor() {
     toggle("minimap", "Minimap"),
     toggle("autoSave", "Auto-save", "save 1s after you stop typing"),
     toggle("formatOnSave", "Format on save"),
+    toggle("files.trimTrailingWhitespace", "Trim trailing whitespace on save", "removes stray spaces at line ends (skipped in Markdown)"),
+    toggle("files.insertFinalNewline", "End files with a newline on save"),
+    h("div", { class: "settings-section-title" }, "Explorer"),
+    toggle("explorer.autoReveal", "Follow the active file", "selects the open file in the explorer and expands its folders"),
   );
 }
 

@@ -21,6 +21,8 @@ import { showProblems } from "./problems";
 import { initMergeConflicts } from "./mergeConflicts";
 import { buildIndex, clearIndex, indexStatus, indexProgress, initIndexer } from "./indexer";
 import { initPresence } from "./presence";
+import { initNavigation, goBack, goForward } from "./navigation";
+import { indentLabel, eolLabel, languageLabel, pickIndentation, pickEol, pickLanguage } from "./editorStatus";
 import { initUpdates, checkForUpdates, showPatchNotes } from "./updates";
 import { initOnboarding, showGetStarted } from "./onboarding";
 import { initStallLog } from "./stallLog";
@@ -121,14 +123,16 @@ const sbBranch = h("button", { class: "sb-item", title: "Checkout branch", oncli
 const sbSync = h("button", { class: "sb-item", title: "Synchronize changes", onclick: () => sync("sync") });
 const sbProblems = h("button", { class: "sb-item", title: "Problems in open files (click to review, Fix with AI)", onclick: () => showProblems() });
 const sbPos = h("button", { class: "sb-item", title: "Go to line (Ctrl+G)", onclick: () => ed.runEditorAction("editor.action.gotoLine") });
-const sbLang = h("span", { class: "sb-item" });
+const sbIndent = h("button", { class: "sb-item", title: "Indentation (click to change or convert)", onclick: () => void pickIndentation().then(renderStatus) });
+const sbEol = h("button", { class: "sb-item", title: "Line endings (click to change)", onclick: () => void pickEol().then(renderStatus) });
+const sbLang = h("button", { class: "sb-item", title: "Language mode (click to change)", onclick: () => void pickLanguage().then(renderStatus) });
 const sbAuto = h("button", { class: "sb-item", onclick: () => toggleAutocomplete() });
 const sbModel = h("button", { class: "sb-item", title: "Model for the current chat mode (click to compare and change)", onclick: () => selectModel() });
 const sbCost = h("button", { class: "sb-item", title: "AI spend this session / Vercel AI Gateway credit balance", onclick: () => refreshCredits(true) });
 const sbIndex = h("button", { class: "sb-item hidden", title: "Codebase index (semantic search for the agent)", onclick: () => runCommand("index.menu") });
 const sbAllowAll = h("button", { class: "sb-item", title: "Agent command approvals: click to toggle auto-approve for this session (the agent runs commands without asking)", onclick: () => { setSessionAllowAll(!isSessionAllowAll()); renderStatus(); if (isSessionAllowAll()) toast("Agent commands will run without approval this session.", "info", 3000); } });
 const sbBoot = h("span", { class: "sb-item muted" });
-statusbar.append(sbBranch, sbSync, sbProblems, h("span", { class: "spacer" }), sbBoot, sbPos, sbLang, sbAuto, sbModel, sbIndex, sbAllowAll, sbCost);
+statusbar.append(sbBranch, sbSync, sbProblems, h("span", { class: "spacer" }), sbBoot, sbPos, sbIndent, sbEol, sbLang, sbAuto, sbModel, sbIndex, sbAllowAll, sbCost);
 
 let credits: { balance: number; used: number } | null = null;
 async function refreshCredits(notify = false) {
@@ -155,13 +159,15 @@ function renderStatus() {
 
   const af = ed.activeFile();
   sbPos.classList.toggle("hidden", !af);
-  sbLang.classList.toggle("hidden", !af);
+  for (const el of [sbLang, sbIndent, sbEol]) el.classList.toggle("hidden", !af);
   if (af) {
     const p = ed.editor.getPosition();
     const sel = ed.editor.getSelection();
     const selLen = sel && !sel.isEmpty() ? af.model.getValueLengthInRange(sel) : 0;
     sbPos.textContent = `Ln ${p?.lineNumber ?? 1}, Col ${p?.column ?? 1}${selLen ? ` (${selLen} selected)` : ""}`;
-    sbLang.textContent = ed.languageName(af.path);
+    sbLang.textContent = languageLabel(af.path, af.model);
+    sbIndent.textContent = indentLabel(af.model);
+    sbEol.textContent = eolLabel(af.model);
   }
   sbAllowAll.replaceChildren(icon(isSessionAllowAll() ? "check-all" : "shield"), isSessionAllowAll() ? " Auto" : " Approve");
   sbAllowAll.classList.toggle("sb-on", isSessionAllowAll());
@@ -407,6 +413,11 @@ C("dev.reload", "Developer: Reload Window", () => location.reload());
 C("file.openRecent", "File: Open Recent…", openRecent);
 C("file.exit", "File: Exit", () => getCurrentWindow().close());
 C("help.about", "Help: About Kodu", () => showSettings("about"));
+C("nav.back", "Go: Back", () => goBack(), "Alt+Left");
+C("nav.forward", "Go: Forward", () => goForward(), "Alt+Right");
+C("editor.reopenClosed", "View: Reopen Closed Editor", () => ed.reopenClosed(), "Ctrl+Shift+T");
+C("explorer.revealActive", "File: Reveal Active File in Explorer", () => { const af = ed.activeFile(); if (af) void reveal(af.path); });
+for (let n = 1; n <= 9; n++) C(`view.tab${n}`, n === 9 ? "View: Open Last Editor" : `View: Open Editor ${n}`, () => ed.activateTabAt(n), `Alt+${n}`);
 C("help.getStarted", "Help: Get Started", () => showGetStarted());
 if (import.meta.env.DEV) {
   // Test onboarding without touching the real key: pretend none is set, then reload into a first run.
@@ -463,11 +474,11 @@ async function openRecent() {
 }
 
 initMenubar(menubarHost, [
-  { label: "File", items: () => ["file.new", "file.newWindow", "-", "file.openFolder", "file.openFolderNewWindow", "file.openRecent", "-", "file.save", "file.saveAll", "editor.autoSave", "-", "prefs.settings", "ai.key", "-", "file.close", "file.closeAll", "file.closeFolder", "-", "file.exit"] },
+  { label: "File", items: () => ["file.new", "file.newWindow", "-", "file.openFolder", "file.openFolderNewWindow", "file.openRecent", "-", "file.save", "file.saveAll", "editor.autoSave", "-", "prefs.settings", "ai.key", "-", "file.close", "file.closeAll", "editor.reopenClosed", "file.closeFolder", "-", "file.exit"] },
   { label: "Edit", items: () => ["edit.undo", "edit.redo", "-", "edit.cut", "edit.copy", "edit.paste", "-", "edit.find", "edit.replace", "view.search", "-", "editor.toggleComment", "editor.format", "editor.formatOnSave"] },
   { label: "Selection", items: () => ["sel.all", "sel.expand", "sel.shrink", "-", "sel.copyUp", "sel.copyDown", "sel.moveUp", "sel.moveDown", "-", "sel.cursorAbove", "sel.cursorBelow", "sel.nextMatch", "sel.allMatches"] },
   { label: "View", items: () => [{ label: "Command Palette…", keybinding: "Ctrl+Shift+P", run: () => void showCommandPalette() }, "-", "view.explorer", "view.search", "view.git", "view.chat", "view.terminal", "-", "preview.open", "preview.url", "-", "view.sidebar", "view.wordWrap", "view.minimap", "-", "view.theme", "view.toggleLight", "view.transparency", "-", "view.zoomIn", "view.zoomOut", "view.zoomReset"] },
-  { label: "Go", items: () => ["file.quickOpen", "editor.gotoLine", "editor.symbol", "-", "editor.definition", "editor.references", "editor.rename", "-", "view.nextTab", "view.prevTab"] },
+  { label: "Go", items: () => ["nav.back", "nav.forward", "-", "file.quickOpen", "editor.gotoLine", "editor.symbol", "-", "editor.definition", "editor.references", "editor.rename", "-", "view.nextTab", "view.prevTab", "explorer.revealActive"] },
   { label: "Terminal", items: () => ["terminal.new", "-", ...shellProfiles().map((p) => `terminal.new.${p.id}`), "-", "view.terminal"] },
   { label: "AI", items: () => ["view.chat", "ai.newChat", "ai.inlineEdit", "-", "ai.model", "ai.autocomplete", "-", "ai.acceptAll", "ai.rejectAll", "ai.autoApprove", "-", "ai.credits", "ai.key"] },
   { label: "Git", items: () => ["git.commit", "git.commitPush", "git.message", "-", "git.pull", "git.push", "git.sync", "git.fetch", "-", "git.checkout", "git.refresh"] },
@@ -480,7 +491,8 @@ const keymap: Record<string, string> = {
   "ctrl+p": "file.quickOpen", "ctrl+shift+p": "__palette", f1: "__palette", "ctrl+b": "view.sidebar", "ctrl+shift+e": "view.explorer", "ctrl+shift+f": "view.search",
   "ctrl+shift+g": "view.git", "ctrl+`": "view.terminal", "ctrl+shift+`": "terminal.new", "ctrl+l": "view.chat", "ctrl+i": "view.chat", "ctrl+shift+l": "ai.newChat",
   "alt+z": "view.wordWrap", "ctrl+=": "view.zoomIn", "ctrl+-": "view.zoomOut", "ctrl+0": "view.zoomReset", "ctrl+tab": "view.nextTab", "ctrl+shift+tab": "view.prevTab",
-  "ctrl+pagedown": "view.nextTab", "ctrl+pageup": "view.prevTab", "ctrl+,": "prefs.settings", "ctrl+k": "ai.inlineEdit",
+  "ctrl+pagedown": "view.nextTab", "alt+arrowleft": "nav.back", "alt+arrowright": "nav.forward", "ctrl+shift+t": "editor.reopenClosed",
+  "alt+1": "view.tab1", "alt+2": "view.tab2", "alt+3": "view.tab3", "alt+4": "view.tab4", "alt+5": "view.tab5", "alt+6": "view.tab6", "alt+7": "view.tab7", "alt+8": "view.tab8", "alt+9": "view.tab9", "ctrl+pageup": "view.prevTab", "ctrl+,": "prefs.settings", "ctrl+k": "ai.inlineEdit",
 };
 
 function keyId(e: KeyboardEvent) {
@@ -511,6 +523,8 @@ window.addEventListener("keydown", (e) => {
   if (id === "ctrl+shift+v" && (e.target as HTMLElement).matches("input, textarea")) return;
   // Ctrl+K inline edit only applies inside the code editor.
   if (id === "ctrl+k" && !(e.target as HTMLElement).closest(".editor-surface")) return;
+  // Alt+arrows / Alt+digits mean word-jumps and escape sequences in shells and text fields.
+  if (/^alt\+(arrow|\d)/.test(id) && (e.target as HTMLElement).closest(".xterm, input, textarea")) return;
   const cmd = keymap[id];
   if (!cmd) return;
   e.preventDefault();
@@ -569,6 +583,7 @@ async function boot() {
   initMergeConflicts();
   initIndexer();
   initPresence();
+  initNavigation();
   initStallLog();
   initUpdates();
   applyLayout();

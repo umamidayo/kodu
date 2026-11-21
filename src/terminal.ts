@@ -6,6 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { state, bus, updateSetting } from "./state";
 import { h, icon, iconButton, clear, contextMenu, toast } from "./ui";
 import { terminalTheme } from "./themes";
+import { linkProvider } from "./termLinks";
 
 export interface ShellProfile {
   id: string;
@@ -141,6 +142,7 @@ export async function newTerminal(cwd?: string, profileId?: string) {
   const el = h("div", { class: "term-instance" });
   bodyEl.append(el);
   term.open(el);
+  term.registerLinkProvider(linkProvider(term, dir));
   let id: number;
   try {
     await cleanup; // never let the startup cleanup kill this new shell

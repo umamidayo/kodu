@@ -2,7 +2,7 @@
 import { fs, DirEntry, basename, dirname, join, relative, samePath, normalize } from "./api";
 import { state, bus } from "./state";
 import { h, icon, iconButton, clear, contextMenu, inputBox, confirmBox, toast, debounce } from "./ui";
-import { openFile, handlePathMoved } from "./editor";
+import { openFile, handlePathMoved, activeFile } from "./editor";
 import { fileIconEl, folderIconEl } from "./icons";
 import { startExplorerDrag, consumeDragClick } from "./dnd";
 
@@ -15,6 +15,11 @@ let titleEl: HTMLElement;
 // Click-vs-rebuild guard: set between pointerdown and pointerup on the tree.
 let pointerDown = false;
 let renderPending = false;
+/** Files cut or copied in the explorer, waiting for Ctrl+V. */
+let clip: { path: string; cut: boolean } | null = null;
+/** Type-to-jump buffer: letters typed in quick succession. */
+let typed = "";
+let typedAt = 0;
 
 const k = (p: string) => normalize(p).toLowerCase();
 
@@ -26,7 +31,7 @@ export function initExplorer(host: HTMLElement) {
     iconButton("new-file", "New File", () => state.root && newEntry(selectedDir(), false)),
     iconButton("new-folder", "New Folder", () => state.root && newEntry(selectedDir(), true)),
     iconButton("refresh", "Refresh", () => refreshAll()),
-    iconButton("collapse-all", "Collapse All", () => { expanded.clear(); if (state.root) expanded.add(k(state.root)); render(); }),
+    iconButton("collapse-all", "Collapse All (Ctrl+Shift+Left)", () => collapseAll()),
   );
   treeEl = h("div", { class: "tree", tabIndex: 0 });
   treeEl.addEventListener("keydown", onKey);
@@ -50,7 +55,12 @@ export function initExplorer(host: HTMLElement) {
     if (treeEl && treeEl.querySelectorAll(".row[data-path]").length) refreshGitDecorations();
     else render();
   });
-  bus.on("active-editor", () => {});
+  // Follow the active file: select it and expand its folders, without switching sidebar panels.
+  bus.on("active-editor", () => {
+    const af = activeFile();
+    if (!af || !state.settings["explorer.autoReveal"] || (selected && samePath(selected, af.path))) return;
+    void reveal(af.path, false);
+  });
   bus.on("reveal", (p) => reveal(p as string));
   bus.on("explorer-move", (m) => { const { from, to } = m as { from: string; to: string }; void move(from, to); });
 }
@@ -95,8 +105,9 @@ async function toggle(dir: string) {
   render();
 }
 
-export async function reveal(path: string) {
-  if (!state.root) return;
+/** Selects a path in the tree, expanding its parent folders. `showView` also switches the sidebar to the explorer. */
+export async function reveal(path: string, showView = true) {
+  if (!state.root || !samePath(path.slice(0, state.root.length), state.root)) return;
   let dir = dirname(path);
   const chain: string[] = [];
   while (dir.length >= state.root.length && !samePath(dir, state.root)) {
@@ -112,7 +123,7 @@ export async function reveal(path: string) {
   selected = path;
   render();
   treeEl.querySelector(".row.selected")?.scrollIntoView({ block: "nearest" });
-  bus.emit("show-view", "explorer");
+  if (showView) bus.emit("show-view", "explorer");
 }
 
 function selectedDir(): string {
@@ -216,7 +227,11 @@ function showMenu(e: MouseEvent, entry: DirEntry) {
     { label: "Open in File Explorer", icon: "folder-opened", action: () => fs.showInExplorer(entry.path).catch((err) => toast(String(err), "error")) },
     { label: "Find in Folder…", icon: "search", action: () => bus.emit("search-in", state.root ? relative(state.root, dir) : "") },
     "-",
+    ...(isRoot ? [] : [{ label: "Cut", keybinding: "Ctrl+X", icon: "files", action: () => cutEntry(entry.path) }]),
     { label: "Copy", keybinding: "Ctrl+C", icon: "copy", action: () => copyEntry(entry.path) },
+    ...(clip ? [{ label: `Paste ${basename(clip.path)}`, keybinding: "Ctrl+V", icon: "clippy", action: () => void paste(dir) }] : []),
+    ...(isRoot ? [] : [{ label: "Duplicate", icon: "copy", action: () => void duplicate(entry.path) }]),
+    "-",
     { label: "Copy Path", action: () => navigator.clipboard.writeText(entry.path) },
     { label: "Copy Relative Path", action: () => navigator.clipboard.writeText(state.root ? relative(state.root, entry.path) : entry.path) },
     ...(isRoot ? [] : ["-" as const,
@@ -271,27 +286,126 @@ async function remove(path: string) {
   }
 }
 
-/** Copies a file/folder: pasting into the AI chat attaches it (other apps get its path as text). */
+/** Copies a file/folder: Ctrl+V in the explorer pastes a copy, pasting into the AI chat attaches it (other apps get its path as text). */
 function copyEntry(path: string) {
   state.copiedPath = path;
+  clip = { path, cut: false };
   void navigator.clipboard.writeText(path);
-  toast(`Copied ${basename(path)}. Paste into the AI chat to attach it.`, "info", 2500);
+  toast(`Copied ${basename(path)}. Paste it into a folder (Ctrl+V) or into the AI chat to attach it.`, "info", 2500);
+}
+
+function cutEntry(path: string) {
+  clip = { path, cut: true };
+  toast(`Cut ${basename(path)}. Select a folder and press Ctrl+V to move it there.`, "info", 2500);
+}
+
+async function copyTo(from: string, dir: string) {
+  try {
+    // copy_path picks a free name ("name copy.ext", "name copy 2.ext", …) and returns it.
+    const to = await fs.copy(from, join(dir, basename(from)));
+    expanded.add(k(dir));
+    await refreshAll();
+    await reveal(to, false);
+  } catch (err) {
+    toast(String(err), "error");
+  }
+}
+
+async function paste(dir: string) {
+  if (!clip) return;
+  const { path, cut } = clip;
+  if (!(await fs.exists(path))) { clip = null; return toast(`${basename(path)} no longer exists.`, "error"); }
+  if (!cut) return copyTo(path, dir);
+  if (samePath(dirname(path), dir)) { clip = null; return; } // moving into its own folder is a no-op
+  if (samePath(dir.slice(0, path.length), path)) return toast("Can't move a folder into itself.", "error");
+  clip = null;
+  expanded.add(k(dir));
+  await move(path, join(dir, basename(path)));
+  await reveal(join(dir, basename(path)), false);
+}
+
+const duplicate = (path: string) => copyTo(path, dirname(path));
+
+function rowsInView() {
+  return [...treeEl.querySelectorAll<HTMLElement>(".row[data-path]")];
+}
+
+function select(path: string) {
+  selected = path;
+  render();
+  treeEl.querySelector(".row.selected")?.scrollIntoView({ block: "nearest" });
 }
 
 function onKey(e: KeyboardEvent) {
-  if (!selected || !state.root) return;
-  if (e.key.toLowerCase() === "c" && e.ctrlKey && !e.shiftKey) { e.preventDefault(); copyEntry(selected); }
+  if (!state.root) return;
+  const rows = rowsInView();
+  if (!selected) {
+    if (rows.length && ["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) { e.preventDefault(); select(rows[0].dataset.path!); }
+    return;
+  }
+  const idx = rows.findIndex((r) => samePath(r.dataset.path!, selected!));
+  const moveBy = (delta: number) => {
+    const next = rows[Math.max(0, Math.min(rows.length - 1, idx + delta))];
+    if (next) select(next.dataset.path!);
+  };
+  const entry = findEntry(selected);
+  const isOpenDir = !!entry?.is_dir && expanded.has(k(entry.path));
+  const parent = dirname(selected);
+  const parentInTree = !samePath(parent, state.root) && !samePath(selected, state.root);
+  const ctrl = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+
+  if (ctrl && !e.shiftKey && key === "c") { e.preventDefault(); copyEntry(selected); }
+  else if (ctrl && !e.shiftKey && key === "x") { e.preventDefault(); cutEntry(selected); }
+  else if (ctrl && !e.shiftKey && key === "v") { e.preventDefault(); void paste(selectedDir()); }
   else if (e.key === "F2") { e.preventDefault(); void rename(selected); }
   else if (e.key === "Delete") { e.preventDefault(); void remove(selected); }
   else if (e.key === "Enter") {
-    const entry = findEntry(selected);
+    e.preventDefault();
     if (entry?.is_dir) void toggle(entry.path);
     else if (entry) void openFile(entry.path);
-  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+  } else if (e.key === " ") {
     e.preventDefault();
-    const rows = [...treeEl.querySelectorAll<HTMLElement>(".row")];
-    const idx = rows.findIndex((r) => r.classList.contains("selected"));
-    const next = rows[Math.max(0, Math.min(rows.length - 1, idx + (e.key === "ArrowDown" ? 1 : -1)))];
-    if (next) { selected = next.title; render(); treeEl.querySelector(".row.selected")?.scrollIntoView({ block: "nearest" }); }
+    if (entry && !entry.is_dir) void openFile(entry.path, { preview: true, focus: false });
+    else if (entry) void toggle(entry.path);
+  } else if (e.key === "ArrowRight") {
+    // Right / Ctrl+Right: expand a folder; plain Right on an open folder steps into it.
+    e.preventDefault();
+    if (entry?.is_dir && !isOpenDir) void toggle(entry.path);
+    else if (isOpenDir && !ctrl) moveBy(1);
+  } else if (e.key === "ArrowLeft") {
+    // Left / Ctrl+Left: collapse an open folder; otherwise go to the parent (Ctrl+Left also collapses it).
+    // Ctrl+Shift+Left collapses everything.
+    e.preventDefault();
+    if (ctrl && e.shiftKey) { collapseAll(); return; }
+    if (isOpenDir) { void toggle(entry!.path); return; }
+    if (!parentInTree) return;
+    if (ctrl) expanded.delete(k(parent));
+    select(parent);
+  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); moveBy(e.key === "ArrowDown" ? 1 : -1); }
+  else if (e.key === "Home") { e.preventDefault(); moveBy(-rows.length); }
+  else if (e.key === "End") { e.preventDefault(); moveBy(rows.length); }
+  else if (e.key === "PageDown" || e.key === "PageUp") {
+    e.preventDefault();
+    const page = Math.max(1, Math.floor(treeEl.clientHeight / (rows[0]?.offsetHeight || 22)) - 1);
+    moveBy(e.key === "PageDown" ? page : -page);
+  } else if (e.key.length === 1 && !ctrl && !e.altKey && /\S/.test(e.key)) {
+    // Type to jump: select the next row whose name starts with the typed letters.
+    const now = Date.now();
+    typed = now - typedAt > 700 ? key : typed + key;
+    typedAt = now;
+    const start = typed.length === 1 ? idx + 1 : idx; // a repeated first letter cycles through matches
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[(start + i) % rows.length];
+      if (basename(r.dataset.path!).toLowerCase().startsWith(typed)) { select(r.dataset.path!); break; }
+    }
   }
+}
+
+function collapseAll() {
+  expanded.clear();
+  if (state.root) expanded.add(k(state.root));
+  const top = selected && state.root ? relative(state.root, selected).split("/")[0] : null;
+  if (top && state.root) selected = join(state.root, top);
+  render();
 }

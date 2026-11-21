@@ -86,6 +86,15 @@ pub fn run() {
         .manage(ai::AiState::default())
         .manage(index::IndexState::default())
         .manage(preview::PreviewState::default())
+        .setup(|app| {
+            #[cfg(windows)]
+            if let Some(w) = tauri::Manager::get_webview_window(app, "main") {
+                window::set_taskbar_icon(&w);
+            }
+            #[cfg(not(windows))]
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
             fs::read_file,

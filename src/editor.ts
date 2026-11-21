@@ -174,7 +174,7 @@ const scheduleTabsRender = debounce(() => renderTabs(), 50);
 const autoSaveTimers = new Map<string, number>();
 function scheduleAutoSave(path: string) {
   clearTimeout(autoSaveTimers.get(key(path)));
-  autoSaveTimers.set(key(path), window.setTimeout(() => saveFile(path), 1000));
+  autoSaveTimers.set(key(path), window.setTimeout(() => saveFile(path, true), 1000));
 }
 
 /** Current contents (unsaved edits included) — used by the AI agent. */
@@ -223,13 +223,46 @@ export async function reloadFromDisk(paths: string[]) {
   renderTabs();
 }
 
-export async function saveFile(path: string) {
+/**
+ * Save hygiene, applied as one undoable edit: trim trailing whitespace (never in Markdown, where two
+ * trailing spaces are a line break) and end the file with a newline. On auto-save, lines with a cursor
+ * are left alone so it can't eat the space you just typed or move the cursor.
+ */
+function tidyBeforeSave(model: monaco.editor.ITextModel, auto: boolean) {
+  const s = state.settings;
+  const markdown = model.getLanguageId() === "markdown" || /\.(md|mdx|markdown)$/i.test(model.uri.path);
+  const trim = s["files.trimTrailingWhitespace"] && !markdown;
+  if (!trim && !s["files.insertFinalNewline"]) return;
+  const cursorLines = new Set(auto && editor.getModel() === model ? (editor.getSelections() ?? []).map((sel) => sel.positionLineNumber) : []);
+  const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
+  const lines = model.getLineCount();
+  if (trim) {
+    for (let n = 1; n <= lines; n++) {
+      if (cursorLines.has(n)) continue;
+      const text = model.getLineContent(n);
+      const end = text.search(/[ \t]+$/);
+      if (end >= 0) edits.push({ range: new monaco.Range(n, end + 1, n, text.length + 1), text: "" });
+    }
+  }
+  if (s["files.insertFinalNewline"] && !cursorLines.has(lines) && model.getValueLength() > 0 && model.getLineContent(lines) !== "") {
+    const col = model.getLineMaxColumn(lines);
+    edits.push({ range: new monaco.Range(lines, col, lines, col), text: model.getEOL() });
+  }
+  if (!edits.length) return;
+  model.pushStackElement();
+  model.pushEditOperations(editor.getModel() === model ? editor.getSelections() : null, edits, () => null);
+  model.pushStackElement();
+}
+
+/** `auto` = triggered by auto-save while you may still be typing. */
+export async function saveFile(path: string, auto = false) {
   const e = files.get(key(path));
   if (!e) return;
   try {
     if (state.settings.formatOnSave && active?.path && samePath(active.path, path)) {
       await editor.getAction("editor.action.formatDocument")?.run();
     }
+    tidyBeforeSave(e.model, auto);
     await fs.writeFile(path, e.model.getValue());
     e.savedVersion = e.model.getAlternativeVersionId();
     e.deleted = false;
@@ -464,6 +497,7 @@ export async function closeTab(tab: Tab, force = false) {
   }
   const idx = tabs.indexOf(tab);
   if (idx < 0) return;
+  if (tab.kind === "file" && tab.path) rememberClosed(tab, idx);
   tabs.splice(idx, 1);
   if (active === tab) {
     if (tab.kind === "diff") diffEditor.setModel(null);
@@ -479,6 +513,45 @@ export async function closeTab(tab: Tab, force = false) {
 
 export function closeActive() {
   if (active) void closeTab(active);
+}
+
+// ---- Reopen closed editors (Ctrl+Shift+T) ----
+const closedTabs: { path: string; index: number; viewState: Tab["viewState"] }[] = [];
+
+function rememberClosed(tab: Tab, index: number) {
+  const viewState = tab === active ? editor.saveViewState() : tab.viewState;
+  const i = closedTabs.findIndex((c) => samePath(c.path, tab.path!));
+  if (i >= 0) closedTabs.splice(i, 1);
+  closedTabs.push({ path: tab.path!, index, viewState });
+  if (closedTabs.length > 20) closedTabs.shift();
+}
+
+/** Reopens the most recently closed file tab where it was, with its cursor and scroll position. */
+export async function reopenClosed() {
+  while (closedTabs.length) {
+    const c = closedTabs.pop()!;
+    if (tabs.some((t) => t.path && samePath(t.path, c.path))) continue;
+    if (!(await fs.exists(c.path))) continue;
+    await ensureModel(c.path).catch(() => null);
+    if (!getEntry(c.path)) continue;
+    const tab: Tab = { id: "file:" + key(c.path), kind: "file", title: basename(c.path), tooltip: c.path, path: c.path, viewState: c.viewState };
+    tabs.splice(Math.min(c.index, tabs.length), 0, tab);
+    await activate(tab);
+    editor.focus();
+    persistSession();
+    return;
+  }
+  toast("No recently closed editors.", "info", 1500);
+}
+
+/** Alt+1…9: switches to tab N (9 = the last tab). */
+export function activateTabAt(n: number) {
+  const tab = n >= 9 ? tabs.at(-1) : tabs[n - 1];
+  if (tab) void activate(tab);
+}
+
+async function closeTabs(list: Tab[]) {
+  for (const t of list) await closeTab(t);
 }
 
 export async function closeAll() {
@@ -616,8 +689,12 @@ function renderTabs() {
         e.preventDefault();
         contextMenu(e.clientX, e.clientY, [
           { label: "Close", keybinding: "Ctrl+W", action: () => closeTab(tab) },
-          { label: "Close Others", action: async () => { for (const t of tabs.filter((t) => t !== tab)) await closeTab(t); } },
+          { label: "Close Others", action: () => closeTabs(tabs.filter((t) => t !== tab)) },
+          { label: "Close to the Right", action: () => closeTabs(tabs.slice(tabs.indexOf(tab) + 1)) },
+          { label: "Close Saved", action: () => closeTabs(tabs.filter((t) => !(t.kind === "file" && t.path && isDirty(t.path)))) },
           { label: "Close All", action: () => closeAll() },
+          ...(tab.preview ? [{ label: "Keep Open", action: () => { tab.preview = false; renderTabs(); } }] : []),
+          { label: "Reopen Closed Editor", keybinding: "Ctrl+Shift+T", action: () => void reopenClosed() },
           ...(tab.path ? ["-" as const,
             { label: "Copy Path", action: () => navigator.clipboard.writeText(tab.path!) },
             { label: "Copy Relative Path", action: () => navigator.clipboard.writeText(state.root ? relative(state.root, tab.path!) : tab.path!) },

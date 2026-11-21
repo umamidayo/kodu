@@ -29,6 +29,8 @@ export const fs = {
   writeFile: (path: string, content: string) => invoke<void>("write_file", { path, content }),
   createDir: (path: string) => invoke<void>("create_dir", { path }),
   rename: (from: string, to: string) => invoke<void>("rename_path", { from, to }),
+  /** Copies a file or folder; adds " copy" / " copy 2" … on name clashes and returns the path used. */
+  copy: (from: string, to: string) => invoke<string>("copy_path", { from, to }),
   remove: (path: string) => invoke<void>("delete_path", { path }),
   exists: (path: string) => invoke<boolean>("path_exists", { path }),
   listFiles: (root: string, limit?: number) => invoke<string[]>("list_files", { root, limit }),
