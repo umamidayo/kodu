@@ -248,7 +248,9 @@ export async function getCredits(): Promise<{ balance: number; used: number } | 
   }
 }
 
-export const hasKey = () => invoke<boolean>("ai_key_status");
+/** Dev builds only: "Developer: Simulate First Run" makes Kodu act as if no key is set, to test onboarding. */
+export const simulatingFirstRun = () => import.meta.env.DEV && localStorage.getItem("kodu:dev:simulateNoKey") === "true";
+export const hasKey = async () => !simulatingFirstRun() && invoke<boolean>("ai_key_status");
 export const setKey = (key: string) => invoke<void>("ai_set_key", { key });
 
 export function formatCost(c: number) {

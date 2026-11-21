@@ -408,6 +408,18 @@ C("file.openRecent", "File: Open Recent…", openRecent);
 C("file.exit", "File: Exit", () => getCurrentWindow().close());
 C("help.about", "Help: About Kodu", () => showSettings("about"));
 C("help.getStarted", "Help: Get Started", () => showGetStarted());
+if (import.meta.env.DEV) {
+  // Test onboarding without touching the real key: pretend none is set, then reload into a first run.
+  C("dev.simulateFirstRun", "Developer: Simulate First Run (pretend no AI key)", () => {
+    store.set("dev:simulateNoKey", true);
+    store.set("onboarded", false);
+    location.reload();
+  });
+  C("dev.endFirstRun", "Developer: End First-Run Simulation", () => {
+    store.set("dev:simulateNoKey", false);
+    location.reload();
+  });
+}
 C("help.patchNotes", "Help: Patch Notes", () => showPatchNotes());
 C("help.checkUpdates", "Help: Check for Updates…", () => checkForUpdates(true));
 bus.on("get-started", () => void showGetStarted());

@@ -2844,6 +2844,13 @@ export function initAgent(host: HTMLElement) {
     inputEl.value = text as string;
     void send();
   });
+  // Puts text in the chat box without sending it (e.g. example prompts from Get Started).
+  bus.on("chat-prefill", (text) => {
+    bus.emit("toggle-chat", true);
+    inputEl.value = text as string;
+    inputEl.dispatchEvent(new Event("input"));
+    inputEl.focus();
+  });
   // Files/folders dropped on the chat (from Windows or Kodu's explorer; see dnd.ts).
   bus.on("chat-attach-paths", (paths) => {
     bus.emit("toggle-chat", true);
