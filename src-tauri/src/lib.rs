@@ -45,6 +45,9 @@ pub fn run() {
     isolate_dev_webview();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // Remembers size, position and maximized state between launches.
         .plugin(tauri_plugin_window_state::Builder::default().build())
         // The Kodu window must never navigate away from the app (e.g. when a file is dropped on it):

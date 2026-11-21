@@ -21,6 +21,8 @@ import { showProblems } from "./problems";
 import { initMergeConflicts } from "./mergeConflicts";
 import { buildIndex, clearIndex, indexStatus, indexProgress, initIndexer } from "./indexer";
 import { initPresence } from "./presence";
+import { initUpdates, checkForUpdates, showPatchNotes } from "./updates";
+import { initOnboarding, showGetStarted } from "./onboarding";
 import { initStallLog } from "./stallLog";
 import { showSettings } from "./settingsView";
 import { registerCommand, runCommand, showCommandPalette, quickOpen, invalidateFileCache, pick } from "./palette";
@@ -227,7 +229,7 @@ async function openPreviewForCurrent() {
 }
 
 async function openFolderDialog() {
-  const dir = await openDialog({ directory: true, multiple: false, title: "Open Folder", defaultPath: state.root ?? "G:\\Repositories" });
+  const dir = await openDialog({ directory: true, multiple: false, title: "Open Folder", defaultPath: state.root ?? undefined });
   if (typeof dir === "string") await openRoot(dir);
 }
 
@@ -279,7 +281,7 @@ const C = (id: string, label: string, run: () => unknown, keybinding?: string) =
 C("file.openFolder", "File: Open Folder…", openFolderDialog, "Ctrl+O");
 C("file.newWindow", "File: New Window", () => invoke("new_window", { folder: null }).catch((e) => toast(String(e), "error")), "Ctrl+Shift+N");
 C("file.openFolderNewWindow", "File: Open Folder in New Window…", async () => {
-  const dir = await openDialog({ directory: true, multiple: false, title: "Open Folder in New Window", defaultPath: state.root ?? "G:\\Repositories" });
+  const dir = await openDialog({ directory: true, multiple: false, title: "Open Folder in New Window", defaultPath: state.root ?? undefined });
   if (typeof dir === "string") await invoke("new_window", { folder: dir }).catch((e) => toast(String(e), "error"));
 });
 C("preview.open", "Preview: Open Preview", () => openPreviewForCurrent(), "Ctrl+Shift+V");
@@ -404,7 +406,12 @@ C("git.refresh", "Git: Refresh", refreshGit);
 C("dev.reload", "Developer: Reload Window", () => location.reload());
 C("file.openRecent", "File: Open Recent…", openRecent);
 C("file.exit", "File: Exit", () => getCurrentWindow().close());
-C("help.about", "Help: About Kodu", () => toast("Kodu 0.1.0 — Tauri + Monaco + Vercel AI Gateway"));
+C("help.about", "Help: About Kodu", () => showSettings("about"));
+C("help.getStarted", "Help: Get Started", () => showGetStarted());
+C("help.patchNotes", "Help: Patch Notes", () => showPatchNotes());
+C("help.checkUpdates", "Help: Check for Updates…", () => checkForUpdates(true));
+bus.on("get-started", () => void showGetStarted());
+bus.on("ai-key-changed", () => void refreshCredits(true));
 C("help.shortcuts", "Help: Keyboard Shortcuts", () => showCommandPalette());
 
 // Edit commands apply to a focused text field if there is one, otherwise to the editor.
@@ -452,7 +459,7 @@ initMenubar(menubarHost, [
   { label: "Terminal", items: () => ["terminal.new", "-", ...shellProfiles().map((p) => `terminal.new.${p.id}`), "-", "view.terminal"] },
   { label: "AI", items: () => ["view.chat", "ai.newChat", "ai.inlineEdit", "-", "ai.model", "ai.autocomplete", "-", "ai.acceptAll", "ai.rejectAll", "ai.autoApprove", "-", "ai.credits", "ai.key"] },
   { label: "Git", items: () => ["git.commit", "git.commitPush", "git.message", "-", "git.pull", "git.push", "git.sync", "git.fetch", "-", "git.checkout", "git.refresh"] },
-  { label: "Help", items: () => ["help.shortcuts", "help.about", "-", "dev.reload", "dev.revealSettingsFolder"] },
+  { label: "Help", items: () => ["help.getStarted", "help.shortcuts", "help.patchNotes", "help.checkUpdates", "help.about", "-", "dev.reload", "dev.revealSettingsFolder"] },
 ]);
 C("dev.revealSettingsFolder", "Developer: Copy Settings Folder Path", async () => { await navigator.clipboard.writeText(await fs.configDir()); toast("Copied settings folder path"); });
 
@@ -551,6 +558,7 @@ async function boot() {
   initIndexer();
   initPresence();
   initStallLog();
+  initUpdates();
   applyLayout();
   ed.monaco.editor.onDidChangeMarkers(() => renderStatus());
 
@@ -579,9 +587,12 @@ async function boot() {
   // Network work after first paint.
   void (async () => {
     if (!(await hasKey())) {
-      toast("No Vercel AI Gateway key found. Run \"AI: Set API Key\" (Ctrl+Shift+P) to enable AI features.", "error");
+      if (store.get("onboarded", false))
+        toast("No Vercel AI Gateway key found, so AI features are off.", "info", 8000, { label: "Set up", run: () => void showGetStarted() });
+      else await initOnboarding();
       return;
     }
+    store.set("onboarded", true);
     await loadModels();
     await refreshCredits();
   })();

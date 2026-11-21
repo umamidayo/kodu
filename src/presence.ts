@@ -6,7 +6,7 @@ import { activeFile } from "./editor";
 import { isRunning } from "./agent";
 import icons from "./presenceIcons.json";
 
-// Extension -> art asset key. The keys match the PNGs from scripts/discord-assets.ps1,
+// Extension -> art asset key. The keys match the PNGs from scripts/discord-assets.mjs,
 // which have to be uploaded under the Discord application (Rich Presence -> Art Assets).
 const iconByExt = new Map<string, keyof typeof icons>();
 for (const [key, icon] of Object.entries(icons) as [keyof typeof icons, (typeof icons)[keyof typeof icons]][])

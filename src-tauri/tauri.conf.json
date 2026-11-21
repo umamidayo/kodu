@@ -37,6 +37,26 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true,
+    "publisher": "umamidayo",
+    "homepage": "https://github.com/umamidayo/kodu",
+    "shortDescription": "A fast, AI-native code editor",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVGMDdEMjFFODA0N0MxRjUKUldUMXdVZUFIdElIN3dTVXAvclRWRUp6bnhxM0NOcUNOeDZzNzBpbm96d1hwQVh6N0tNSjZGSUEK",
+      "endpoints": [
+        "https://github.com/umamidayo/kodu/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

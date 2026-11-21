@@ -5,8 +5,10 @@ import { h, icon, iconButton, clear, debounce } from "./ui";
 import { openFile, openCustomTab } from "./editor";
 import { getCredits, getSessionCost, formatCost, allModelInfos, modelStats, ModelStats } from "./ai";
 import { THEMES } from "./themes";
+import { appVersion, checkForUpdates, showPatchNotes, REPO_URL } from "./updates";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
-type Section = "usage" | "appearance" | "editor" | "terminal" | "ai" | "discord";
+type Section = "usage" | "appearance" | "editor" | "terminal" | "ai" | "discord" | "about";
 
 let host: HTMLElement | null = null;
 let bodyEl: HTMLElement | null = null;
@@ -43,6 +45,7 @@ function render() {
     ["terminal", "terminal", "Terminal"],
     ["ai", "sparkle", "AI"],
     ["discord", "comment-discussion", "Discord"],
+    ["about", "info", "About"],
   ];
   for (const [id, ic, label] of items) {
     nav.append(h("button", { class: `settings-nav-item ${current === id ? "active" : ""}`, onclick: () => { current = id; render(); } },
@@ -60,6 +63,7 @@ function render() {
     case "terminal": renderTerminal(); break;
     case "ai": renderAI(); break;
     case "discord": renderDiscord(); break;
+    case "about": renderAbout(); break;
   }
 }
 
@@ -242,5 +246,30 @@ function renderDiscord() {
     toggle("discord.showFile", "Show file name", "e.g. \"Editing agent.ts\""),
     toggle("discord.showLine", "Show line number", "e.g. \"line 42\" — the cursor's line in the active file"),
     toggle("discord.showAiStatus", "Show AI activity", "e.g. \"AI is working\" while the agent runs"),
+  );
+}
+
+// ---------------- About & updates ----------------
+
+function renderAbout() {
+  const versionEl = h("span", { class: "about-version" }, "…");
+  void appVersion().then((v) => { versionEl.textContent = v; });
+  const status = h("span", { class: "muted small" });
+  const checkBtn = h("button", { class: "btn small" }, icon("refresh"), " Check for updates");
+  checkBtn.onclick = async () => {
+    checkBtn.disabled = true;
+    status.textContent = "Checking…";
+    const r = await checkForUpdates(true);
+    status.textContent = r.kind === "available" ? `Version ${r.version} is available.` : r.kind === "error" ? "Couldn't reach GitHub." : "You're up to date.";
+    checkBtn.disabled = false;
+  };
+  bodyEl!.append(
+    h("div", { class: "settings-section-title" }, "Kodu"),
+    row("Version", versionEl, import.meta.env.DEV ? "development build" : "installed build"),
+    row("Patch notes", h("button", { class: "btn small", onclick: () => void showPatchNotes() }, icon("history"), " Open patch notes"), "what changed in each release"),
+    row("Source code", h("button", { class: "btn small", onclick: () => void openUrl(REPO_URL) }, icon("github"), " GitHub"), REPO_URL.replace("https://", "")),
+    h("div", { class: "settings-section-title" }, "Updates"),
+    row("Check now", h("div", { class: "about-check" }, checkBtn, status)),
+    toggle("updates.autoCheck", "Check automatically", "on startup and every 6 hours; you choose when to install"),
   );
 }

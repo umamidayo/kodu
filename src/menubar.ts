@@ -1,6 +1,7 @@
 // Application menu bar (File, Edit, View, ...) built on the command registry.
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { h, icon } from "./ui";
+import { koduMark } from "./icons";
 import { bus } from "./state";
 import { getCommand, runCommand } from "./palette";
 
@@ -25,7 +26,7 @@ function shortLabel(label: string) {
 export function initMenubar(host: HTMLElement, defs: Menu[]) {
   menus = defs;
   barEl = h("div", { class: "menubar", role: "menubar" },
-    h("span", { class: "menubar-logo" }, icon("code")),
+    h("span", { class: "menubar-logo" }, koduMark()),
     ...defs.map((m, i) => h("div", {
       class: "menubar-item",
       role: "menuitem",

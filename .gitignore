@@ -3,3 +3,13 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 *.log
+
+# Secrets: never commit keys or local env/config
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+.tauri/
+.claude/settings.local.json

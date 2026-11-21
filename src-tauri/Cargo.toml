@@ -27,6 +27,9 @@ dirs = "7.0.0"
 window-vibrancy = "0.8.1"
 tauri-plugin-window-state = "2.5.0"
 discord-rich-presence = "1.1.0"
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-process = "2.4.0"
+tauri-plugin-opener = "2.7.3"
 
 [profile.release]
 opt-level = 3

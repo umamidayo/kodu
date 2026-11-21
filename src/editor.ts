@@ -8,7 +8,7 @@ import HtmlWorker from "monaco-editor/language/html/html.worker?worker";
 import { fs, basename, relative, samePath, normalize, isImagePath } from "./api";
 import { state, bus, store, loadSettings } from "./state";
 import { h, icon, iconButton, clear, contextMenu, toast, debounce } from "./ui";
-import { fileIconEl } from "./icons";
+import { fileIconEl, koduMark } from "./icons";
 
 self.MonacoEnvironment = {
   getWorker(_id: string, label: string) {
@@ -249,6 +249,12 @@ export async function saveActive() {
   }
 }
 
+/** True when any open file has unsaved edits. */
+export function hasUnsaved() {
+  for (const [, e] of files) if (e.model.getAlternativeVersionId() !== e.savedVersion) return true;
+  return false;
+}
+
 export async function saveAll() {
   for (const [, e] of files) if (e.model.getAlternativeVersionId() !== e.savedVersion) await saveFile(e.model.uri.fsPath);
 }
@@ -376,6 +382,11 @@ export async function openCustomTab(o: { id: string; title: string; tooltip?: st
     tabs.splice(idx, 0, tab);
   }
   await activate(tab);
+}
+
+export function closeCustomTab(id: string) {
+  const tab = tabs.find((t) => t.id === id);
+  if (tab) void closeTab(tab, true);
 }
 
 export function setCustomTabTitle(id: string, title: string) {
@@ -665,9 +676,11 @@ function renderWelcome() {
   ];
   welcomeEl.append(
     h("div", { class: "welcome-inner" },
-      h("div", { class: "welcome-logo" }, h("span", { class: "logo-mark" }, "</>"), h("span", null, "Kodu")),
+      h("div", { class: "welcome-logo" }, koduMark("logo-mark"), h("span", null, "Kodu")),
       state.root ? null : h("div", { class: "welcome-actions" },
-        h("button", { class: "btn primary", onclick: () => bus.emit("open-folder") }, icon("folder-opened"), " Open Folder"),
+        h("div", { class: "welcome-buttons" },
+          h("button", { class: "btn primary", onclick: () => bus.emit("open-folder") }, icon("folder-opened"), " Open Folder"),
+          h("button", { class: "btn", onclick: () => bus.emit("get-started") }, icon("rocket"), " Get Started")),
         ...store.get<string[]>("recent", []).slice(0, 8).map((r) =>
           h("a", { class: "recent", onclick: () => bus.emit("open-root", r), title: r }, icon("folder"), h("span", null, basename(r)), h("span", { class: "muted" }, r)))),
       h("div", { class: "welcome-keys" }, ...keys.map(([label, k]) => h("div", { class: "key-row" }, h("span", null, label), h("kbd", null, k)))),

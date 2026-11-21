@@ -16,6 +16,9 @@
     "core:window:allow-internal-toggle-maximize",
     "core:window:allow-start-dragging",
     "core:window:allow-is-maximized",
-    "core:webview:default"
+    "core:webview:default",
+    "updater:default",
+    "process:allow-restart",
+    "opener:allow-open-url"
   ]
 }

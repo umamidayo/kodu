@@ -59,6 +59,8 @@ export interface Settings {
   "discord.showFile": boolean;
   "discord.showLine": boolean;
   "discord.showAiStatus": boolean;
+  /** Check GitHub for a new Kodu release on startup and every few hours. */
+  "updates.autoCheck": boolean;
 }
 
 export const defaultSettings: Settings = {
@@ -108,6 +110,7 @@ export const defaultSettings: Settings = {
   "discord.showFile": true,
   "discord.showLine": false,
   "discord.showAiStatus": true,
+  "updates.autoCheck": true,
 };
 
 export const state = {

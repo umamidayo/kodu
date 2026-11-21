@@ -2,6 +2,14 @@
 
 A fast, AI-native code editor for Windows. Built with Tauri (Rust) + Monaco (the VS Code editor) and powered by the Vercel AI Gateway, so you pay per token for exactly what you use, with no subscription.
 
+## Install
+
+Download **`Kodu_x.y.z_x64-setup.exe`** from the [latest release](https://github.com/umamidayo/kodu/releases/latest) and run it. Kodu installs for your user account, so no admin rights are needed.
+
+Kodu updates itself. When a new release is out you get a notification with **Update & restart** or **Skip for now**. You can also check manually in Settings → About, which shows the version you're running. **Help → Patch Notes** lists what changed in each version ([CHANGELOG.md](CHANGELOG.md)).
+
+On first launch, a **Get Started** page walks you through adding your own AI key, picking models and a theme, and optional Discord presence. Reopen it any time with **Help → Get Started**. Kodu ships with no API keys. Yours is stored on your PC only (see [AI setup](#ai-setup)).
+
 **Settings** (Ctrl+, or the gear): a real settings page with Usage & Cost, Appearance, Editor, Terminal and AI sections. The Usage tab shows your session spend, lifetime spend and remaining gateway credit, plus a per-model table (calls, latency, tokens/s, spend). `settings.json` is still openable for advanced keys ("Preferences: Open settings.json (Advanced)").
 
 ## Features
@@ -59,7 +67,7 @@ A fast, AI-native code editor for Windows. Built with Tauri (Rust) + Monaco (the
 
 ## AI setup
 
-Kodu reads your Vercel AI Gateway key from (in order) `%APPDATA%\Kodu\gateway.key`, the `AI_GATEWAY_API_KEY` environment variable, or your user environment in the registry. Set or replace it with **AI: Set API Key** in the command palette.
+Kodu reads your Vercel AI Gateway key from (in order) `%APPDATA%\Kodu\gateway.key`, the `AI_GATEWAY_API_KEY` environment variable, or your user environment in the registry. Set or replace it on the **Get Started** page or with **AI: Set API Key** in the command palette. Create a key at [vercel.com/ai-gateway](https://vercel.com/ai-gateway).
 
 Models are any [AI Gateway model id](https://vercel.com/ai-gateway/models). Change the chat model from the picker under the chat box. Set the others in Settings (Ctrl+,):
 
@@ -92,6 +100,20 @@ npm run tauri dev -- -- G:\some\folder # open a folder on launch
 npm run tauri build                    # optimized build + installer in src-tauri\target\release\bundle\nsis
 ```
 
+### Releasing
+
+Releases are built by GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) when a `v*.*.*` tag is pushed. The workflow builds the NSIS installer, signs it for the updater, and publishes a GitHub release with `latest.json`, which installed copies poll.
+
+1. Add a `## [x.y.z] - YYYY-MM-DD` section at the top of `CHANGELOG.md`. It becomes the release notes and the in-app patch notes.
+2. `npm run release -- x.y.z` bumps the version in `package.json`, `tauri.conf.json`, `Cargo.toml` and the lockfiles.
+3. `git commit -am "Release vx.y.z"`, `git tag vx.y.z`, `git push && git push origin vx.y.z`.
+
+Update signing uses a minisign key pair. The public key is in `tauri.conf.json`. The private key must never be committed: keep it at `~/.tauri/kodu.key` and in the repository secret `TAURI_SIGNING_PRIVATE_KEY`. If it's lost, existing installs can't verify new updates, so back it up somewhere safe.
+
+### Discord art assets
+
+`npm run discord-assets` renders `assets/discord/*.png` (512×512) from the logos in `assets/discord/logos/` and `src-tauri/icon.svg`. Upload them with the same file names under your Discord application → Rich Presence → Art Assets. After changing `src-tauri/icon.svg`, also run `npx tauri icon src-tauri/icon.svg` and delete the generated `android/` and `ios/` folders.
+
 ### Layout
 
 ```
@@ -113,5 +135,7 @@ src/             TypeScript front end (no framework)
   mergeConflicts.ts  conflict parser, CodeLens resolver, AI merge
   indexer.ts     codebase index control (build/search/clear UI)
   aiEditor.ts    autocomplete + Ctrl+K inline edit
+  updates.ts     auto-update notification + patch notes tab
+  onboarding.ts  first-run Get Started page
   explorer.ts / search.ts / git.ts / terminal.ts / palette.ts
 ```
