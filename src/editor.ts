@@ -422,11 +422,11 @@ export function closeCustomTab(id: string) {
   if (tab) void closeTab(tab, true);
 }
 
-export function setCustomTabTitle(id: string, title: string) {
+export function setCustomTabTitle(id: string, title: string, tooltip?: string) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab || tab.title === title) return;
   tab.title = title;
-  tab.tooltip = title;
+  tab.tooltip = tooltip ?? title;
   if (tab === active) render(); // also refreshes the window title
   else renderTabs();
 }

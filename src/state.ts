@@ -67,6 +67,16 @@ export interface Settings {
   "discord.showAiStatus": boolean;
   /** Check GitHub for a new Kodu release on startup and every few hours. */
   "updates.autoCheck": boolean;
+  /** Path to claude.exe; empty = find it on PATH. */
+  "claudeCode.path": string;
+  /** Serve Kodu's codebase index to Claude Code over MCP (codebase_search). */
+  "claudeCode.codebaseSearch": boolean;
+  /** Route Claude Code through a local Headroom compression proxy. */
+  "claudeCode.headroom": boolean;
+  "claudeCode.headroomPort": number;
+  /** Ponytail plugin (installed into the user's Claude Code) and its default level. */
+  "claudeCode.ponytail": boolean;
+  "claudeCode.ponytailMode": string;
 }
 
 export const defaultSettings: Settings = {
@@ -120,6 +130,12 @@ export const defaultSettings: Settings = {
   "discord.showLine": false,
   "discord.showAiStatus": true,
   "updates.autoCheck": true,
+  "claudeCode.path": "",
+  "claudeCode.codebaseSearch": true,
+  "claudeCode.headroom": false,
+  "claudeCode.headroomPort": 8787,
+  "claudeCode.ponytail": false,
+  "claudeCode.ponytailMode": "full",
 };
 
 export const state = {

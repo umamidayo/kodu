@@ -2,6 +2,25 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.2.0] - 2026-11-21
+
+Claude Code, built into Kodu, plus tools that make it use fewer tokens.
+
+### Claude Code panel
+- **The real Claude Code in a Kodu tab.** Press Ctrl+Alt+C, or choose AI → New Claude Code Session. Every Claude Code feature works, because it is Claude Code: slash commands like `/usage`, `/context`, `/rewind` and `/mcp`, plan mode, sub-agents, plugins and permission prompts. Each session gets its own tab, named after what you're working on. Needs the Claude Code CLI and your own Claude login.
+- **Claude Code's keys go to Claude Code.** In a session, Ctrl+R (history), Ctrl+J, Ctrl+B, Shift+Tab and Esc reach Claude Code. Only Ctrl+P, Ctrl+Shift+P, Ctrl+Tab, Ctrl+\` and a few view shortcuts stay with Kodu. Shift+Enter adds a new line, and Ctrl+V pastes text or lets Claude Code read an image from the clipboard.
+- **Send code to Claude.** Ctrl+Alt+K types the current file, or the selected lines, into the prompt as `@path#L1-3`.
+- **Pick up where you left off** with Continue Last Session or Resume a Session… in the command palette. After Claude Code exits, press Enter in its tab to continue.
+
+### Token savers
+Set these in Settings → AI → Claude Code. Hover a session's tab to see which ones are active.
+- **Codebase search.** When the codebase index is built, Claude Code gets Kodu's semantic `codebase_search`. One search replaces many file searches and reads.
+- **Headroom.** Sends Claude Code through a local [Headroom](https://github.com/headroomlabs-ai/headroom) proxy that compresses tool output before it reaches Claude. Install it with `pip install "headroom-ai[proxy]"`. Kodu finds it even when Python's Scripts folder isn't on your PATH, starts the proxy when needed and stops it when Kodu closes. Works with Claude subscription logins.
+- **Ponytail.** One switch installs the [Ponytail](https://github.com/DietrichGebert/ponytail) plugin into Claude Code, so it writes no more code than the task needs. Choose lite, full or ultra.
+
+### Claude Code in the chat
+- The chat's model dropdown offers **Claude Code · Opus / Sonnet / Haiku** for quick work in Kodu's chat. Edits go to the review bar and checkpoints, commands go through Kodu's approval, and Ask mode stays read-only. For everything else, including plan mode, use the panel.
+
 ## [0.1.1] - 2026-11-21
 
 Quality-of-life improvements from other editors.

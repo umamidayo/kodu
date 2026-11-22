@@ -889,3 +889,8 @@ body.dnd-active, body.dnd-active * { cursor: grabbing !important; user-select: n
 a.link { color: var(--accent); cursor: pointer; text-decoration: none; }
 :root:not([data-theme="light"]) a.link { color: #4daafc; }
 a.link:hover { text-decoration: underline; }
+
+.row-inline { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+
+.claude-term { position: absolute; inset: 6px 4px 4px 12px; }
+.claude-term .xterm { height: 100%; }

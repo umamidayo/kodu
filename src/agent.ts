@@ -14,6 +14,7 @@ import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, c
 import { reveal } from "./explorer";
 import { contextBudget, summarizableLimit, summarizeMessages, tokensSaved, contextUsage } from "./summarize";
 import { getProblems, fileProblems, formatProblems, openProblems } from "./problems";
+import { isClaudeModel, claudeInstalled, claudeStatus, CLAUDE_MODELS, runClaudeTurn, historyText } from "./claudeCode";
 import { contentHash, loadCheckpoints, saveCheckpoints, deleteCheckpoints, planRestore, ChatCheckpoints } from "./checkpoints";
 
 // ---------------- Checkpoints ----------------
@@ -65,6 +66,9 @@ interface Chat {
   summaryCovers?: number;
   /** Messages waiting to run after the current turn (Cursor-style queue). */
   queue?: Queued[];
+  /** Claude Code session backing this chat, and the message count it was in sync at. */
+  claudeSession?: string;
+  claudeAt?: number;
 }
 
 interface Queued {
@@ -835,7 +839,7 @@ async function send() {
     content += `\n\n${await contextText(c, getFileContent)}`;
     if (c.kind === "image" && c.dataUrl) images.push(c.dataUrl);
   }
-  if (images.length && !modelInfo(modelFor(mode))?.tags.includes("vision")) {
+  if (images.length && !isClaudeModel(modelFor(mode)) && !modelInfo(modelFor(mode))?.tags.includes("vision")) {
     toast(`${shortName(modelFor(mode))} can't see images, so the image was described by name only. Pick a model with "vision" to send images.`, "info", 7000);
   }
 
@@ -1063,26 +1067,29 @@ async function runAgent(modelOverride?: string) {
   const ctx = runCtx;
   render();
   try {
-    const root = state.root!;
-    const [skills, commands, hooks] = await Promise.all([loadSkills(root), loadSlashCommands(root), loadHooks(root)]);
-    skillsCache = skills;
-    slashCache = commands;
-    hooksCache = hooks;
-    const mcpErrors = await connectMcp(root);
-    for (const e of mcpErrors) toast(e, "error");
-    const sysByMode = new Map<Mode, string>();
-    for (const m of ["agent", "plan", "ask"] as Mode[]) sysByMode.set(m, await systemPrompt(m));
-    const sys = sysByMode.get(mode)!;
-    sysForMeter = sys;
-    const toolsFor = (m: Mode) => {
-      const allowed = toolNames(m);
-      return [...TOOLS.filter((t) => allowed.has(t.function.name)), ...(m === "agent" ? mcpDefs() : [])];
-    };
-    await runLoop({
-      c, ctx, msgs: c.messages, sys, model, tools: toolsFor(mode), maxSteps: state.settings["ai.maxSteps"], keepGoing: true,
-      refresh: () => ({ sys: sysByMode.get(mode) ?? sys, tools: toolsFor(mode) }),
-      summary: c,
-    });
+    if (isClaudeModel(model)) await runClaudeChat(c, model, signal);
+    else {
+      const root = state.root!;
+      const [skills, commands, hooks] = await Promise.all([loadSkills(root), loadSlashCommands(root), loadHooks(root)]);
+      skillsCache = skills;
+      slashCache = commands;
+      hooksCache = hooks;
+      const mcpErrors = await connectMcp(root);
+      for (const e of mcpErrors) toast(e, "error");
+      const sysByMode = new Map<Mode, string>();
+      for (const m of ["agent", "plan", "ask"] as Mode[]) sysByMode.set(m, await systemPrompt(m));
+      const sys = sysByMode.get(mode)!;
+      sysForMeter = sys;
+      const toolsFor = (m: Mode) => {
+        const allowed = toolNames(m);
+        return [...TOOLS.filter((t) => allowed.has(t.function.name)), ...(m === "agent" ? mcpDefs() : [])];
+      };
+      await runLoop({
+        c, ctx, msgs: c.messages, sys, model, tools: toolsFor(mode), maxSteps: state.settings["ai.maxSteps"], keepGoing: true,
+        refresh: () => ({ sys: sysByMode.get(mode) ?? sys, tools: toolsFor(mode) }),
+        summary: c,
+      });
+    }
   } finally {
     ctx.approval?.resolve(false);
     runCtx = prevCtx;
@@ -1096,6 +1103,44 @@ async function runAgent(modelOverride?: string) {
   // The queue waits for the turn to end, then runs the next message (paused while one is being edited).
   // After a manual Stop the queue stays put — the user decides when to continue.
   if (editingQueued < 0 && !signal.aborted) void runQueued(c);
+}
+
+/** One turn through the Claude Code CLI (see claudeCode.ts); resumes the chat's Claude session when in sync. */
+async function runClaudeChat(c: Chat, model: string, signal: AbortSignal) {
+  let ui = c.messages.length - 1;
+  while (ui >= 0 && c.messages[ui].role !== "user") ui--;
+  const turn = c.messages[ui];
+  const prior = c.messages.slice(0, Math.max(0, ui));
+  // A checkpoint restore, edit or gateway-model turn makes the Claude session stale: start fresh with a recap.
+  const resume = c.claudeSession && c.claudeAt === ui ? c.claudeSession : undefined;
+  const start = c.messages.length;
+  try {
+    await runClaudeTurn({
+      root: state.root!, mode, model, msgs: c.messages,
+      text: ui === c.messages.length - 1 ? turn?.content ?? "" : "Continue.",
+      images: ui === c.messages.length - 1 ? turn?.images : undefined,
+      session: resume, history: resume ? undefined : historyText(prior.filter((m) => !m.nudge)),
+      signal, render: scheduleRender,
+      approveCommand, approveTool, track,
+      onSession: (id) => { c.claudeSession = id; },
+    });
+  } catch (err) {
+    c.messages.push({ role: "assistant", content: "", error: String((err as Error).message ?? err) });
+  }
+  const answered = new Set(c.messages.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
+  for (const m of c.messages.slice(start)) for (const tc of m.tool_calls ?? []) {
+    if (!answered.has(tc.id)) c.messages.push({ role: "tool", tool_call_id: tc.id, content: "Cancelled by the user." });
+  }
+  for (const m of c.messages.slice(start)) c.cost += m.cost ?? 0;
+  c.claudeAt = c.messages.length;
+}
+
+/** Approval for a third-party MCP tool Claude Code wants to call. */
+async function approveTool(callId: string): Promise<boolean> {
+  if (state.settings["ai.autoApproveCommands"] || sessionAllowAll) return true;
+  const ok = await new Promise<{ ok: boolean }>((resolve) => { runCtx!.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+  runCtx!.approval = null;
+  return ok.ok;
 }
 
 /** After the first run of a chat, replaces the placeholder title with a short generated one. */
@@ -2254,7 +2299,7 @@ function setBuildModel(id: string) {
 function buildModelSel(): HTMLSelectElement {
   const current = buildModel();
   const sel = h("select", { class: "select build-model", title: "Model used to build this plan", disabled: !!running() });
-  const models = [...new Set([modelFor("agent"), current, ...state.settings["ai.models"]])];
+  const models = [...new Set([modelFor("agent"), current, ...state.settings["ai.models"], ...(claudeInstalled() ? CLAUDE_MODELS.map((m) => m.id) : [])])];
   for (const m of models) {
     const info = modelInfo(m);
     sel.append(h("option", { value: m, selected: m === current }, shortName(m) + (info && !info.tags.includes("tool-use") ? " ⚠" : "")));
@@ -2625,11 +2670,11 @@ function renderModelOptions() {
   if (!modelSel) return;
   clear(modelSel);
   const current = modelFor(mode);
-  const models = [...new Set([current, ...state.settings["ai.models"]])];
+  const models = [...new Set([current, ...state.settings["ai.models"], ...(claudeInstalled() ? CLAUDE_MODELS.map((m) => m.id) : [])])];
   for (const m of models) modelSel.append(h("option", { value: m, selected: m === current }, shortName(m)));
   modelSel.append(h("option", { value: "__more" }, "Browse all models…"));
   const info = modelInfo(current);
-  if (!info && !namesRequested) {
+  if (!info && !namesRequested && !isClaudeModel(current)) {
     namesRequested = true; // show proper names once the model list has loaded
     void loadModels().then(renderModelOptions);
   }
@@ -2834,6 +2879,7 @@ export function initAgent(host: HTMLElement) {
   initMentions(inputEl, composerEl, (a) => addAttachments([a]));
   initSlashCommands(inputEl, composerEl, slashItems);
   renderModelOptions();
+  void claudeStatus().then(() => renderModelOptions()); // adds Claude Code models once the CLI is found
   bus.on("settings", renderModelOptions);
   bus.on("active-editor", () => renderChips());
   bus.on("selection", () => renderChips());

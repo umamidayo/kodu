@@ -1,6 +1,7 @@
 // Model browser: compare price, speed, context and capabilities, check access, pick per use, star favorites.
 import { state, updateSetting, Settings } from "./state";
 import { h, icon, iconButton, clear, toast, fuzzyScore } from "./ui";
+import { isClaudeModel, claudeModelName } from "./claudeCode";
 import { loadModels, allModelInfos, modelInfo, modelStats, modelAccess, checkAccess, ModelInfo, Access, formatCost } from "./ai";
 
 export type ModelTarget = "agent" | "plan" | "ask" | "autocomplete" | "edit" | "index";
@@ -43,6 +44,7 @@ export async function toggleFavorite(id: string) {
 }
 
 export function shortName(id: string) {
+  if (isClaudeModel(id)) return claudeModelName(id);
   return modelInfo(id)?.name ?? id.split("/").pop() ?? id;
 }
 

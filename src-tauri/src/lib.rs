@@ -1,4 +1,5 @@
 mod ai;
+mod claude;
 mod fs;
 mod git;
 mod index;
@@ -41,6 +42,13 @@ fn isolate_dev_webview() {
 }
 
 pub fn run() {
+    // Helper modes Claude Code launches (see claude.rs); they never open a window.
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--claude-hook") => std::process::exit(claude::hook_relay(args.get(2).map_or("", |s| s), args.get(3).map_or("", |s| s))),
+        Some("--mcp-index") => std::process::exit(claude::mcp_index_server(args.get(2).map_or("", |s| s))),
+        _ => {}
+    }
     #[cfg(all(debug_assertions, windows))]
     isolate_dev_webview();
     tauri::Builder::default()
@@ -152,6 +160,16 @@ pub fn run() {
             preview::preview_proxy,
             web::fetch_url,
             web::web_search,
+            claude::claude_status,
+            claude::claude_exe,
+            claude::claude_inherited_vars,
+            claude::claude_cli,
+            claude::claude_run,
+            claude::claude_cancel,
+            claude::claude_bridge,
+            claude::claude_hook_reply,
+            claude::headroom_ensure,
+            claude::headroom_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Kodu")
@@ -160,6 +178,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 jobs::shutdown();
                 mcp::shutdown();
+                claude::shutdown();
             }
         });
 }

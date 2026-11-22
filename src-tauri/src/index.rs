@@ -262,13 +262,18 @@ pub struct IndexHit {
 
 #[tauri::command]
 pub async fn index_search(root: String, query: String, k: Option<usize>) -> Result<Vec<IndexHit>, String> {
-    let file = index_file(&root).ok_or("no config dir")?;
+    search(&root, &query, k.unwrap_or(8)).await
+}
+
+/// Top-`k` chunks for `query` (also used by the `--mcp-index` server for Claude Code).
+pub async fn search(root: &str, query: &str, k: usize) -> Result<Vec<IndexHit>, String> {
+    let file = index_file(root).ok_or("no config dir")?;
     let bytes = std::fs::read(&file).map_err(|_| "Index not built. Use search_files instead.".to_string())?;
     let store: Store = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if store.dims == 0 || store.chunks.is_empty() {
         return Err("Index not built. Use search_files instead.".to_string());
     }
-    let (qvecs, _) = crate::ai::embed_direct(&store.model, vec![query]).await?;
+    let (qvecs, _) = crate::ai::embed_direct(&store.model, vec![query.to_string()]).await?;
     let q = &qvecs[0];
     let dims = store.dims;
     let mut scored: Vec<(f32, usize)> = Vec::with_capacity(store.chunks.len());
@@ -282,11 +287,11 @@ pub async fn index_search(root: String, query: String, k: Option<usize>) -> Resu
         scored.push((cosine(q, &v), i));
     }
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let k = k.unwrap_or(8).min(scored.len());
+    let k = k.min(scored.len());
     let mut out = Vec::with_capacity(k);
     for (score, i) in scored.into_iter().take(k) {
         let c = &store.chunks[i];
-        let mut p = PathBuf::from(&root);
+        let mut p = PathBuf::from(root);
         for seg in c.path.split('/') {
             p.push(seg);
         }

@@ -5,6 +5,7 @@ import { h, icon, iconButton, clear, debounce } from "./ui";
 import { openFile, openCustomTab } from "./editor";
 import { getCredits, getSessionCost, formatCost, allModelInfos, modelStats, ModelStats } from "./ai";
 import { THEMES } from "./themes";
+import { claudeStatus, setPonytail, headroomStatus } from "./claudeCode";
 import { appVersion, checkForUpdates, showPatchNotes, REPO_URL } from "./updates";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
@@ -237,6 +238,45 @@ function renderAI() {
     textInput("ai.indexModel", "Embedding model"),
     h("div", { class: "settings-section-title" }, "Autocomplete"),
     toggle("ai.autocomplete", "Enable ghost-text suggestions"),
+  );
+  renderClaudeCode();
+}
+
+/** Claude Code backend: CLI status plus the token optimizations (index over MCP, Headroom, Ponytail). */
+function renderClaudeCode() {
+  const status = h("span", { class: "muted small" }, "checking…");
+  void claudeStatus(true).then((st) => {
+    status.textContent = st.path ? `${st.version ?? "installed"} · AI → New Claude Code Session (Ctrl+Alt+C)` : "not found: install Claude Code, or set its path below";
+  });
+  const headroomState = h("span", { class: "muted small" }, "");
+  const refreshHeadroom = () => {
+    if (!state.settings["claudeCode.headroom"]) { headroomState.textContent = "off"; return; }
+    void headroomStatus().then((ok) => { headroomState.textContent = ok ? "proxy running" : "starts with the next Claude Code turn"; });
+  };
+  refreshHeadroom();
+  const headroomBtn = h("button", { class: `switch ${state.settings["claudeCode.headroom"] ? "on" : ""}`, role: "switch", onclick: async () => {
+    await updateSetting("claudeCode.headroom", !state.settings["claudeCode.headroom"]);
+    headroomBtn.classList.toggle("on", state.settings["claudeCode.headroom"]);
+    refreshHeadroom();
+  } }, h("span", { class: "knob" }));
+  const ponyBtn = h("button", { class: `switch ${state.settings["claudeCode.ponytail"] ? "on" : ""}`, role: "switch", onclick: async () => {
+    ponyBtn.setAttribute("disabled", "");
+    await setPonytail(!state.settings["claudeCode.ponytail"]);
+    ponyBtn.removeAttribute("disabled");
+    ponyBtn.classList.toggle("on", state.settings["claudeCode.ponytail"]);
+  } }, h("span", { class: "knob" }));
+  bodyEl!.append(
+    h("div", { class: "settings-section-title" }, "Claude Code", status),
+    textInput("claudeCode.path", "claude.exe path", "empty = find it on PATH", "%USERPROFILE%/.local/bin/claude.exe"),
+    toggle("claudeCode.codebaseSearch", "Codebase index over MCP", "gives Claude Code Kodu's semantic codebase_search (needs a built index) instead of many Grep/Read calls"),
+    row("Headroom compression", h("div", { class: "row-inline" }, headroomState, headroomBtn), "routes requests through a local Headroom proxy that compresses tool output; needs pip install \"headroom-ai[proxy]\""),
+    numInput("claudeCode.headroomPort", "Headroom port", undefined, 1024, 65535),
+    row("Ponytail plugin", ponyBtn, "installs the Ponytail plugin into Claude Code so it writes no more code than needed"),
+    select("claudeCode.ponytailMode", "Ponytail level", [
+      { value: "lite", label: "Lite: suggests simpler options" },
+      { value: "full", label: "Full (default)" },
+      { value: "ultra", label: "Ultra: aggressive YAGNI" },
+    ]),
   );
 }
 

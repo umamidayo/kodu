@@ -37,6 +37,19 @@ let panelEl: HTMLElement;
 let cleanup: Promise<unknown> = Promise.resolve();
 let profiles: ShellProfile[] = [];
 let profilesLoaded: Promise<unknown> = Promise.resolve();
+/** PTYs owned by other views (Claude Code sessions): their output goes to these handlers instead of a terminal tab. */
+const external = new Map<number, { data: (d: string) => void; exit: () => void }>();
+
+/** Routes a PTY's output to `data` (flushing anything that arrived before) and its exit to `exit`. */
+export function attachPty(id: number, data: (d: string) => void, exit: () => void) {
+  external.set(id, { data, exit });
+  for (const d of early.get(id) ?? []) data(d);
+  early.delete(id);
+  return () => external.delete(id);
+}
+
+/** Resolves once leftover PTYs from before a reload are cleaned up (spawn only after this). */
+export const ptyReady = () => cleanup;
 
 export function shellProfiles() {
   return profiles;
@@ -65,6 +78,8 @@ export function initTerminal(panel: HTMLElement) {
   // Shells left over from before a window reload would otherwise keep running unseen.
   cleanup = invoke("pty_kill_all").catch(() => {});
   void listen<{ id: number; data: string }>("pty-data", (e) => {
+    const ext = external.get(e.payload.id);
+    if (ext) return ext.data(e.payload.data);
     detectServer(e.payload.id, e.payload.data);
     const t = terms.find((t) => t.id === e.payload.id);
     if (t) t.term.write(e.payload.data);
@@ -74,6 +89,8 @@ export function initTerminal(panel: HTMLElement) {
     }
   });
   void listen<number>("pty-exit", (e) => {
+    const ext = external.get(e.payload);
+    if (ext) { external.delete(e.payload); return ext.exit(); }
     const t = terms.find((t) => t.id === e.payload);
     if (t) { t.exited = true; t.term.write("\r\n\x1b[90m[Process exited. Press any key to close.]\x1b[0m"); }
   });

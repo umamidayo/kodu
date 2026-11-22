@@ -1,4 +1,5 @@
 import "./styles.css";
+import { openClaudeSession, addSelectionToClaude, inClaudeTerm } from "./claudePanel";
 import "@xterm/xterm/css/xterm.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -337,6 +338,10 @@ C("editor.autoSave", "Preferences: Toggle Auto Save", () => updateSetting("autoS
 C("prefs.settings", "Preferences: Open Settings (Ctrl+,)", openSettings, "Ctrl+,");
 C("prefs.settingsJson", "Preferences: Open settings.json (Advanced)", () => ed.openFile(state.settingsPath));
 C("ai.inlineEdit", "AI: Inline Edit / Generate", () => inlineEdit(), "Ctrl+K");
+C("claude.new", "Claude Code: New Session", () => void openClaudeSession(), "Ctrl+Alt+C");
+C("claude.continue", "Claude Code: Continue Last Session", () => void openClaudeSession(["--continue"]));
+C("claude.resume", "Claude Code: Resume a Session…", () => void openClaudeSession(["--resume"]));
+C("claude.addSelection", "Claude Code: Add File / Selection to Prompt", () => void addSelectionToClaude(), "Ctrl+Alt+K");
 C("ai.newChat", "AI: New Chat", () => { toggleChat(true); newChat(); }, "Ctrl+Shift+L");
 C("ai.model", "AI: Browse & Compare Models…", () => selectModel());
 C("ai.autocomplete", "AI: Toggle Autocomplete", toggleAutocomplete);
@@ -480,7 +485,7 @@ initMenubar(menubarHost, [
   { label: "View", items: () => [{ label: "Command Palette…", keybinding: "Ctrl+Shift+P", run: () => void showCommandPalette() }, "-", "view.explorer", "view.search", "view.git", "view.chat", "view.terminal", "-", "preview.open", "preview.url", "-", "view.sidebar", "view.wordWrap", "view.minimap", "-", "view.theme", "view.toggleLight", "view.transparency", "-", "view.zoomIn", "view.zoomOut", "view.zoomReset"] },
   { label: "Go", items: () => ["nav.back", "nav.forward", "-", "file.quickOpen", "editor.gotoLine", "editor.symbol", "-", "editor.definition", "editor.references", "editor.rename", "-", "view.nextTab", "view.prevTab", "explorer.revealActive"] },
   { label: "Terminal", items: () => ["terminal.new", "-", ...shellProfiles().map((p) => `terminal.new.${p.id}`), "-", "view.terminal"] },
-  { label: "AI", items: () => ["view.chat", "ai.newChat", "ai.inlineEdit", "-", "ai.model", "ai.autocomplete", "-", "ai.acceptAll", "ai.rejectAll", "ai.autoApprove", "-", "ai.credits", "ai.key"] },
+  { label: "AI", items: () => ["view.chat", "ai.newChat", "ai.inlineEdit", "-", "claude.new", "claude.continue", "claude.resume", "claude.addSelection", "-", "ai.model", "ai.autocomplete", "-", "ai.acceptAll", "ai.rejectAll", "ai.autoApprove", "-", "ai.credits", "ai.key"] },
   { label: "Git", items: () => ["git.commit", "git.commitPush", "git.message", "-", "git.pull", "git.push", "git.sync", "git.fetch", "-", "git.checkout", "git.refresh"] },
   { label: "Help", items: () => ["help.getStarted", "help.shortcuts", "help.patchNotes", "help.checkUpdates", "help.about", "-", "dev.reload", "dev.revealSettingsFolder"] },
 ]);
@@ -492,7 +497,7 @@ const keymap: Record<string, string> = {
   "ctrl+shift+g": "view.git", "ctrl+`": "view.terminal", "ctrl+shift+`": "terminal.new", "ctrl+l": "view.chat", "ctrl+i": "view.chat", "ctrl+shift+l": "ai.newChat",
   "alt+z": "view.wordWrap", "ctrl+=": "view.zoomIn", "ctrl+-": "view.zoomOut", "ctrl+0": "view.zoomReset", "ctrl+tab": "view.nextTab", "ctrl+shift+tab": "view.prevTab",
   "ctrl+pagedown": "view.nextTab", "alt+arrowleft": "nav.back", "alt+arrowright": "nav.forward", "ctrl+shift+t": "editor.reopenClosed",
-  "alt+1": "view.tab1", "alt+2": "view.tab2", "alt+3": "view.tab3", "alt+4": "view.tab4", "alt+5": "view.tab5", "alt+6": "view.tab6", "alt+7": "view.tab7", "alt+8": "view.tab8", "alt+9": "view.tab9", "ctrl+pageup": "view.prevTab", "ctrl+,": "prefs.settings", "ctrl+k": "ai.inlineEdit",
+  "alt+1": "view.tab1", "alt+2": "view.tab2", "alt+3": "view.tab3", "alt+4": "view.tab4", "alt+5": "view.tab5", "alt+6": "view.tab6", "alt+7": "view.tab7", "alt+8": "view.tab8", "alt+9": "view.tab9", "ctrl+pageup": "view.prevTab", "ctrl+,": "prefs.settings", "ctrl+k": "ai.inlineEdit", "ctrl+alt+c": "claude.new", "ctrl+alt+k": "claude.addSelection",
 };
 
 function keyId(e: KeyboardEvent) {
@@ -502,6 +507,9 @@ function keyId(e: KeyboardEvent) {
   if (e.code === "Minus") key = "-";
   return `${e.ctrlKey || e.metaKey ? "ctrl+" : ""}${e.shiftKey ? "shift+" : ""}${e.altKey ? "alt+" : ""}${key}`;
 }
+
+/** Kodu shortcuts that still work while a Claude Code session has focus. */
+const CLAUDE_PASSTHROUGH = new Set(["ctrl+shift+p", "ctrl+p", "ctrl+`", "ctrl+,", "ctrl+tab", "ctrl+shift+tab", "ctrl+alt+c", "ctrl+shift+e", "ctrl+shift+f", "ctrl+shift+g", "f1"]);
 
 window.addEventListener("keydown", (e) => {
   // Escape always closes the topmost modal overlay — a safety valve so a broken
@@ -516,6 +524,9 @@ window.addEventListener("keydown", (e) => {
   }
   if (document.querySelector(".overlay")) return; // modal dialogs handle their own keys
   const id = keyId(e);
+  // Claude Code uses most Ctrl keys itself (xterm cancels the browser default for keys it handles; Ctrl+R history, Ctrl+J newline, Ctrl+B background, Ctrl+T/O views…):
+  // inside a session only a few navigation shortcuts stay with Kodu.
+  if (inClaudeTerm(e.target) && !CLAUDE_PASSTHROUGH.has(id)) return;
   // Block browser reload / find / print shortcuts that don't make sense in an editor.
   if (["f5", "ctrl+r", "ctrl+shift+r", "ctrl+f5", "ctrl+u", "ctrl+j"].includes(id)) { e.preventDefault(); return; }
   if (id === "ctrl+f" && !(e.target as HTMLElement).closest(".monaco-editor")) { e.preventDefault(); return; }

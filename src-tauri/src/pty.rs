@@ -104,6 +104,8 @@ pub fn pty_spawn(
     cwd: String,
     shell: Option<String>,
     args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    env_remove: Option<Vec<String>>,
     cols: u16,
     rows: u16,
 ) -> Result<u32, String> {
@@ -116,6 +118,12 @@ pub fn pty_spawn(
     cmd.env("TERM", "xterm-256color");
     // Keeps Git Bash's login shell in `cwd` instead of jumping to $HOME.
     cmd.env("CHERE_INVOKING", "1");
+    for k in env_remove.unwrap_or_default() {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env.unwrap_or_default() {
+        cmd.env(k, v);
+    }
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     let killer = child.clone_killer();
     drop(pair.slave);
