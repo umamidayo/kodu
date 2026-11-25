@@ -10,8 +10,8 @@ import { relative } from "./api";
 import { terminalTheme } from "./themes";
 import { linkProvider } from "./termLinks";
 import { attachPty, ptyReady } from "./terminal";
-import { openCustomTab, setCustomTabTitle, activeFile } from "./editor";
-import { claudeStatus, claudeEnv, mcpConfigFile, CODEBASE_HINT } from "./claudeCode";
+import { openCustomTab, setCustomTabTitle, setCustomTabTooltip, activeFile } from "./editor";
+import { claudeStatus, claudeEnv, mcpConfigFile, CODEBASE_HINT, type Report } from "./claudeCode";
 
 interface Session {
   tabId: string;
@@ -20,6 +20,8 @@ interface Session {
   fit: FitAddon;
   el: HTMLElement;
   exited: boolean;
+  /** Which token savers this session was launched with (shown in the tab tooltip). */
+  note: string;
   detach: () => void;
 }
 
@@ -27,19 +29,31 @@ const sessions: Session[] = [];
 let lastFocused: Session | null = null;
 let seq = 0;
 
-/** Builds the launch: claude.exe, its args (MCP index, prompt hint) and env (Headroom, Ponytail). */
-async function launchSpec(root: string, extra: string[]) {
-  const st = await claudeStatus(true);
-  if (!st.path) throw new Error("Claude Code isn't installed. Install it (npm i -g @anthropic-ai/claude-code, or the native installer), or set its path in Settings → AI → Claude Code.");
-  const [env, mcp] = await Promise.all([claudeEnv(), mcpConfigFile(root)]);
-  const args = [...extra, ...(mcp ? ["--mcp-config", mcp, "--append-system-prompt", CODEBASE_HINT] : [])];
-  const savers = [env.ANTHROPIC_BASE_URL ? "Headroom" : "", mcp ? "codebase_search" : "", state.settings["claudeCode.ponytail"] ? `Ponytail (${state.settings["claudeCode.ponytailMode"] || "full"})` : ""].filter(Boolean);
-  return { path: st.path, args, env, savers };
-}
-
 type Spec = Awaited<ReturnType<typeof launchSpec>>;
 
-async function spawn(s: Session, spec: Spec) {
+/** Writes startup progress into the session's terminal (rewrites the current line until `done`). */
+const reporter = (s: Session): Report => (msg, done) => s.term.write(`\r\x1b[2K${msg}${done ? "\r\n" : ""}`);
+const seconds = (since: number) => ((performance.now() - since) / 1000).toFixed(1);
+
+/** Builds the launch: claude.exe, its args (MCP index, prompt hint) and env (Headroom, Ponytail). Reports each step. */
+async function launchSpec(root: string, extra: string[], report: Report) {
+  report("Checking Claude Code…");
+  const st = await claudeStatus(true);
+  if (!st.path) throw new Error("Claude Code isn't installed. Install it (npm i -g @anthropic-ai/claude-code, or the native installer), or set its path in Settings → AI → Claude Code.");
+  report(`✓ Claude Code ${st.version?.split(" ")[0] ?? ""}`.trimEnd(), true);
+  const env = await claudeEnv(report);
+  const mcp = await mcpConfigFile(root);
+  report(mcp ? "✓ Codebase search: on (Kodu index)" : "· Codebase search: off (run Index: Build to enable it)", true);
+  const ponytail = state.settings["claudeCode.ponytail"] ? `Ponytail (${state.settings["claudeCode.ponytailMode"] || "full"})` : "";
+  if (ponytail) report(`✓ ${ponytail}`, true);
+  const args = [...extra, ...(mcp ? ["--mcp-config", mcp, "--append-system-prompt", CODEBASE_HINT] : [])];
+  const savers = [env.ANTHROPIC_BASE_URL ? "Headroom" : "", mcp ? "codebase_search" : "", ponytail].filter(Boolean);
+  const note = savers.length ? `token savers: ${savers.join(", ")}` : "no token savers active (Settings → AI → Claude Code)";
+  return { path: st.path, args, env, note };
+}
+
+async function spawn(s: Session, spec: Spec, report: Report, started: number) {
+  report("Starting Claude Code…");
   await ptyReady();
   s.fit.fit();
   s.pty = await invoke<number>("pty_spawn", {
@@ -49,21 +63,19 @@ async function spawn(s: Session, spec: Spec) {
     cols: s.term.cols || 100, rows: s.term.rows || 30,
   });
   s.exited = false;
+  s.note = spec.note;
+  setCustomTabTooltip(s.tabId, `Claude Code · ${spec.note}`);
   s.detach = attachPty(s.pty, (d) => s.term.write(d), () => {
     s.exited = true;
     s.term.write("\r\n\x1b[90m[Claude Code exited. Press Enter to continue the session, or close the tab.]\x1b[0m\r\n");
   });
+  report(`\x1b[32m✓ Launched in ${seconds(started)} s\x1b[0m`, true);
 }
 
 /** Opens a new Claude Code session tab. `extra` are CLI args, e.g. ["--continue"]. */
 export async function openClaudeSession(extra: string[] = []) {
   if (!state.root) return toast("Open a folder first: Claude Code works in the workspace folder.", "error");
-  let spec: Spec;
-  try {
-    spec = await launchSpec(state.root, extra);
-  } catch (err) {
-    return toast(String((err as Error).message ?? err), "error", 9000);
-  }
+  const started = performance.now();
   const tabId = `claude-${++seq}`;
   const term = new Terminal({
     fontFamily: state.settings.fontFamily,
@@ -77,7 +89,7 @@ export async function openClaudeSession(extra: string[] = []) {
   const fit = new FitAddon();
   term.loadAddon(fit);
   const el = h("div", { class: "claude-term" });
-  const s: Session = { tabId, pty: -1, term, fit, el, exited: true, detach: () => {} };
+  const s: Session = { tabId, pty: -1, term, fit, el, exited: true, note: "starting…", detach: () => {} };
   sessions.push(s);
 
   const write = (data: string) => { if (!s.exited) void invoke("pty_write", { id: s.pty, data }); };
@@ -104,13 +116,12 @@ export async function openClaudeSession(extra: string[] = []) {
   });
   term.onTitleChange((title) => {
     const t = title.trim() || "Claude Code";
-    setCustomTabTitle(tabId, t, `${t}\n${saversNote}`);
+    setCustomTabTitle(tabId, t, `${t}\n${s.note}`);
   });
   el.addEventListener("focusin", () => { lastFocused = s; });
 
-  const saversNote = spec.savers.length ? `token savers: ${spec.savers.join(", ")}` : "no token savers active (Settings → AI → Claude Code)";
-  const tooltip = `Claude Code · ${saversNote}`;
-  await openCustomTab({ id: tabId, title: "Claude Code", tooltip, icon: "sparkle", el, onClose: () => close(s) });
+  // The tab opens before anything slow happens, so the startup steps are visible from the first click.
+  await openCustomTab({ id: tabId, title: "Claude Code", tooltip: "Claude Code · starting…", icon: "sparkle", el, onClose: () => close(s) });
   term.open(el);
   term.registerLinkProvider(linkProvider(term, state.root));
   new ResizeObserver(() => {
@@ -121,10 +132,13 @@ export async function openClaudeSession(extra: string[] = []) {
     } catch { /* not laid out yet */ }
   }).observe(el);
 
+  const report = reporter(s);
   try {
-    await spawn(s, spec);
+    const spec = await launchSpec(state.root, extra, report);
+    await spawn(s, spec, report, started);
   } catch (err) {
-    term.write(`\x1b[31m${String((err as Error).message ?? err)}\x1b[0m\r\n`);
+    report(`\x1b[31m✗ ${String((err as Error).message ?? err)}\x1b[0m`, true);
+    report("\x1b[90mPress Enter to retry, or close the tab.\x1b[0m", true);
   }
   lastFocused = s;
   requestAnimationFrame(() => term.focus());
@@ -132,11 +146,13 @@ export async function openClaudeSession(extra: string[] = []) {
 
 async function restart(s: Session) {
   s.detach();
-  s.term.write("\x1b[90mContinuing…\x1b[0m\r\n");
+  const report = reporter(s);
+  const started = performance.now();
+  report("Continuing the session…", true);
   try {
-    await spawn(s, await launchSpec(state.root!, ["--continue"]));
+    await spawn(s, await launchSpec(state.root!, ["--continue"], report), report, started);
   } catch (err) {
-    s.term.write(`\x1b[31m${String((err as Error).message ?? err)}\x1b[0m\r\n`);
+    report(`\x1b[31m✗ ${String((err as Error).message ?? err)}\x1b[0m`, true);
   }
 }
 

@@ -2,6 +2,19 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.2.1] - 2026-11-24
+
+Claude Code startup feedback and a tab fix.
+
+### Claude Code
+- **See what the launch is doing.** A new Claude Code tab opens immediately and prints each startup step as it runs: the Claude Code version, the Headroom proxy (with a live seconds counter, since a cold start can take 10–60 s), codebase search, Ponytail, and the total launch time.
+- **Clear errors.** If a step fails, the reason is shown in red, with "Press Enter to retry."
+- **Tab tooltip** shows which token savers are active once the launch is ready.
+
+### Fixes
+- The **X button** on editor tabs works when the tab isn't active. Before, the first click activated the tab, which redrew the tab strip and swallowed the click. Middle-click was unaffected.
+- Claude Code's version shows as just the number (e.g. "2.1.331").
+
 ## [0.2.0] - 2026-11-21
 
 Claude Code, built into Kodu, plus tools that make it use fewer tokens.

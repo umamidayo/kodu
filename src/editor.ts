@@ -422,6 +422,13 @@ export function closeCustomTab(id: string) {
   if (tab) void closeTab(tab, true);
 }
 
+export function setCustomTabTooltip(id: string, tooltip: string) {
+  const tab = tabs.find((t) => t.id === id);
+  if (!tab || tab.tooltip === tooltip) return;
+  tab.tooltip = tooltip;
+  renderTabs();
+}
+
 export function setCustomTabTitle(id: string, title: string, tooltip?: string) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab || tab.title === title) return;
@@ -682,7 +689,8 @@ function renderTabs() {
       title: tab.tooltip,
       onmousedown: (e: MouseEvent) => {
         if (e.button === 1) { e.preventDefault(); void closeTab(tab); }
-        else if (e.button === 0) void activate(tab);
+        // Activating re-renders the strip, which would swallow the click on the X: leave the X to its own handler.
+        else if (e.button === 0 && !(e.target as HTMLElement).closest(".tab-close")) void activate(tab);
       },
       ondblclick: () => { tab.preview = false; renderTabs(); },
       oncontextmenu: (e: MouseEvent) => {

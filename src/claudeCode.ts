@@ -82,17 +82,30 @@ export async function setPonytail(on: boolean): Promise<void> {
 
 export const headroomStatus = () => invoke<boolean>("headroom_status", { port: state.settings["claudeCode.headroomPort"] || 8787 });
 
+/** Progress sink for startup: `done` ends the line; without it the line is rewritten in place. */
+export type Report = (msg: string, done?: boolean) => void;
+
 /** Env vars for Claude Code: routes through Headroom when it's enabled and reachable, sets Ponytail's level. */
-export async function claudeEnv(): Promise<Record<string, string>> {
+export async function claudeEnv(report: Report = () => {}): Promise<Record<string, string>> {
   const env: Record<string, string> = {};
   if (state.settings["claudeCode.headroom"]) {
     const port = state.settings["claudeCode.headroomPort"] || 8787;
+    const t0 = performance.now();
+    const elapsed = () => ((performance.now() - t0) / 1000).toFixed(0);
+    // A cold start loads Headroom's Python packages, which can take tens of seconds: show a live counter.
+    const tick = () => report(`Headroom proxy: starting on port ${port}… ${elapsed()} s (a cold start can take 10–60 s)`);
+    tick();
+    const timer = setInterval(tick, 1000);
     try {
-      if (await invoke<boolean>("headroom_ensure", { port })) toast(`Headroom proxy started on port ${port}.`, "info");
+      const started = await invoke<boolean>("headroom_ensure", { port });
+      const secs = ((performance.now() - t0) / 1000).toFixed(1);
+      report(started ? `✓ Headroom proxy started in ${secs} s` : `✓ Headroom proxy already running`, true);
       env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
       env.HEADROOM_TELEMETRY = "off";
     } catch (e) {
-      toast(`Headroom unavailable, running without it. ${e}`, "error", 9000);
+      report(`✗ Headroom unavailable, continuing without it: ${String(e)}`, true);
+    } finally {
+      clearInterval(timer);
     }
   }
   const mode = state.settings["claudeCode.ponytailMode"];
