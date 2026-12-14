@@ -2,6 +2,20 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.3.0] - 2026-12-13
+
+### Editor and sidebar
+- Review unstaged changes from the top of the editor. Compare syntax-highlighted previous code, move between changes, and revert one change with undo.
+- Browse files with language icons, folder counts, and animated editor tabs. Search and Source Control share Explorer's spacing and show clearer counts.
+- Keep typing through Git refreshes and use a commit message field that grows with the text.
+
+### Agent chat
+- Move, resize, expand, or minimize chat. Search history inside the window and fork a conversation from a message.
+- Drag session tabs to reorder them and scroll through open tabs with the mouse wheel. Keep drafts and attachments separate while switching sessions.
+- Pause the follow-up queue to edit a message. Save the revision or discard it to keep the original.
+- Switch between Agent, Plan, and Ask, attach files, and open Live Preview for tool activity.
+- See estimated context use, reported tokens and costs, cache reuse, elapsed time, and recognized test results above the composer.
+
 ## [0.2.1] - 2026-11-24
 
 Claude Code startup feedback and a tab fix.

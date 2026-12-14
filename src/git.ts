@@ -39,14 +39,24 @@ const abs = (rel: string) => join(state.root!, ...rel.split("/"));
 
 export function initGit(el: HTMLElement) {
   host = el;
-  msgInput = h("textarea", { class: "field commit-input", placeholder: "Message (Ctrl+Enter to commit)", rows: 1, spellcheck: true });
+  msgInput = h("textarea", { class: "field commit-input", placeholder: "Commit message", title: "Ctrl+Enter to commit", "aria-label": "Commit message", rows: 1, spellcheck: true });
   msgInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); void commit(); }
   });
-  msgInput.addEventListener("input", () => {
-    msgInput.style.height = "auto";
-    msgInput.style.height = Math.min(200, msgInput.scrollHeight) + "px";
-  });
+  if (!CSS.supports("field-sizing", "content")) {
+    const resizeMessage = () => {
+      if (!msgInput.clientWidth) return;
+      msgInput.style.height = "auto";
+      msgInput.style.height = Math.min(200, msgInput.scrollHeight + 2) + "px";
+    };
+    msgInput.addEventListener("input", resizeMessage);
+    let width = 0;
+    new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      resizeMessage();
+    }).observe(msgInput);
+  }
   commitBox = h("div", { class: "commit-box" },
     h("div", { class: "commit-input-wrap" }, msgInput,
       iconButton("sparkle", "Generate commit message with AI", () => generateMessage(), "commit-ai")));

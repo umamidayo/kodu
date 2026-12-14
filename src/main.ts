@@ -61,13 +61,13 @@ app.append(menubarHost, activity, sidebar, leftSash, center, rightSash, chat, st
 
 function applyLayout() {
   app.style.setProperty("--sidebar-w", layout.sidebarOpen ? `${layout.sidebar}px` : "0px");
-  app.style.setProperty("--chat-w", layout.chatOpen ? `${layout.chat}px` : "0px");
+  app.style.setProperty("--chat-w", "0px");
   center.style.setProperty("--panel-h", layout.panelOpen ? `${layout.panel}px` : "0px");
   sidebar.classList.toggle("collapsed", !layout.sidebarOpen);
   chat.classList.toggle("collapsed", !layout.chatOpen);
   panel.classList.toggle("collapsed", !layout.panelOpen);
   leftSash.classList.toggle("hidden", !layout.sidebarOpen);
-  rightSash.classList.toggle("hidden", !layout.chatOpen);
+  rightSash.classList.add("hidden");
   panelSash.classList.toggle("hidden", !layout.panelOpen);
   for (const [name, el] of Object.entries(views)) el.classList.toggle("hidden", name !== layout.view);
   activity.querySelectorAll<HTMLElement>("[data-view]").forEach((b) => b.classList.toggle("active", layout.sidebarOpen && b.dataset.view === layout.view));
@@ -76,7 +76,7 @@ function applyLayout() {
 }
 
 makeSash(leftSash, "x", () => layout.sidebar, (s, d) => { layout.sidebar = Math.max(170, Math.min(600, s + d)); applyLayout(); });
-makeSash(rightSash, "x", () => layout.chat, (s, d) => { layout.chat = Math.max(300, Math.min(900, s - d)); applyLayout(); });
+
 makeSash(panelSash, "y", () => layout.panel, (s, d) => { layout.panel = Math.max(100, Math.min(window.innerHeight - 200, s - d)); applyLayout(); });
 
 function showView(v: View) {

@@ -1,3 +1,5 @@
+import { installReview } from "./floatingReview";
+import "./editorReview.css";
 // Monaco setup, tabs, file models, diff views and save/reload logic.
 import * as monaco from "monaco-editor";
 import EditorWorker from "monaco-editor/editor/editor.worker?worker";
@@ -121,9 +123,11 @@ export function initEditor(host: HTMLElement) {
   const diffWrap = h("div", { class: "diff-wrap hidden" }, diffBarEl, diffEl);
   welcomeEl = h("div", { class: "welcome" });
   customEl = h("div", { class: "custom-host hidden" });
-  host.append(tabsEl, crumbsEl, h("div", { class: "editor-stack" }, editorEl, diffWrap, customEl, welcomeEl));
+  const tabBar = h("div", { class: "editor-tab-bar" }, tabsEl);
+  host.append(tabBar, crumbsEl, h("div", { class: "editor-stack" }, editorEl, diffWrap, customEl, welcomeEl));
 
   editor = monaco.editor.create(editorEl, { model: null, ...editorOptions() });
+  installReview(editor, editorEl.parentElement!, tabBar, activeFile);
   diffEditor = monaco.editor.createDiffEditor(diffEl, { ...editorOptions(), originalEditable: false, renderSideBySide: true, ignoreTrimWhitespace: false, renderOverviewRuler: true });
 
   // JS/TS: be permissive so projects without a tsconfig still get useful IntelliSense.
@@ -679,7 +683,10 @@ function render() {
   bus.emit("title", document.title);
 }
 
+let lastActiveTab: string | undefined;
 function renderTabs() {
+  const changed = lastActiveTab !== active?.id;
+  lastActiveTab = active?.id;
   clear(tabsEl);
   for (const tab of tabs) {
     const dirty = tab.kind === "file" && tab.path && isDirty(tab.path);
@@ -714,6 +721,7 @@ function renderTabs() {
       h("span", { class: "tab-title" }, tab.title),
       h("span", { class: "tab-close" }, dirty ? h("span", { class: "dirty-dot" }) : null, iconButton("close", "Close (Ctrl+W)", () => closeTab(tab))),
     );
+    if (changed && tab === active) el.classList.add("tab-enter");
     tabsEl.append(el);
     if (tab === active) requestAnimationFrame(() => el.scrollIntoView({ block: "nearest", inline: "nearest" }));
   }

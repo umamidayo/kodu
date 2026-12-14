@@ -9,7 +9,10 @@ import { modelFor, setModelFor, showModelPicker, shortName } from "./modelPicker
 import { openPreview, reloadPreview, previewInfo, formatPreviewLogs } from "./preview";
 import { invoke } from "@tauri-apps/api/core";
 import { activeFile, getFileContent, setFileContent, openFile, openDiff, closeDiff, handlePathMoved, editor, monaco, openCustomTab, setCustomTabTitle } from "./editor";
-import { pickFile, pick } from "./palette";
+import { activityUI, beginTiming, endTiming, type Tokens } from "./chatActivity";
+import { installChatWindow } from "./chatWindow";
+import { open as openFiles } from "@tauri-apps/plugin-dialog";
+import { pickFile as pickWorkspaceFile } from "./palette";
 import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, chipIcon, chipTitle, sameCtx, initMentions, initSlashCommands, SlashItem, notePlainPaste, htmlToText } from "./chatInput";
 import { reveal } from "./explorer";
 import { contextBudget, summarizableLimit, summarizeMessages, tokensSaved, contextUsage } from "./summarize";
@@ -38,6 +41,9 @@ function persistCheckpoints() {
 }
 
 type UIMsg = ChatMessage & {
+  inherited?: boolean;
+  replyModel?: string;
+  tokens?: Tokens;
   id?: string; // stable id, used to key checkpoints
   /** Internal "keep going" nudge; rendered as a small muted line, not a user bubble. */
   nudge?: boolean;
@@ -55,6 +61,7 @@ type UIMsg = ChatMessage & {
 };
 
 interface Chat {
+  elapsed?: number;
   id: string;
   title: string;
   created: number;
@@ -118,6 +125,22 @@ let chips: Ctx[] = [];
 let includeCurrent = true;
 /** Index of the queue entry being edited, or -1. While editing, the queue is paused. */
 let editingQueued = -1;
+type Draft = { text: string; chips: Ctx[]; includeCurrent: boolean; editing: number };
+const drafts = new WeakMap<Chat, Draft>();
+const beforeEdit = new WeakMap<Chat, Draft>();
+function captureDraft(): Draft {
+  return { text: inputEl.value, chips, includeCurrent, editing: editingQueued };
+}
+function restoreDraft(d = drafts.get(chat)) {
+  inputEl.value = d?.text ?? "";
+  chips = d?.chips ?? [];
+  includeCurrent = d?.includeCurrent ?? true;
+  editingQueued = d?.editing ?? -1;
+  autosize();
+}
+function queuePaused(c: Chat) {
+  return (chat === c ? editingQueued : drafts.get(c)?.editing ?? -1) >= 0;
+}
 
 let composerEl: HTMLElement;
 let rootEl: HTMLElement, titleEl: HTMLElement, messagesEl: HTMLElement, changesEl: HTMLElement, chipsEl: HTMLElement, compactEl: HTMLElement;
@@ -125,8 +148,9 @@ let queueEl: HTMLElement;
 let chatTabsEl: HTMLElement;
 /** Stable "Working…" pill — updated in place, never rebuilt (would eat clicks). */
 let thinkingEl: HTMLElement;
-let inputEl: HTMLTextAreaElement, sendBtn: HTMLButtonElement, modelSel: HTMLSelectElement, modeSel: HTMLSelectElement, costEl: HTMLElement;
-let modeIconEl: HTMLElement, modeWrapEl: HTMLElement;
+let inputEl: HTMLTextAreaElement, sendBtn: HTMLButtonElement, modelSel: HTMLSelectElement, costEl: HTMLElement;
+let modeWrapEl: HTMLElement;
+let activity: ReturnType<typeof activityUI>;
 let ctxMeterEl: HTMLElement;
 
 const k = (p: string) => normalize(p).toLowerCase();
@@ -804,11 +828,14 @@ async function slashItems(): Promise<SlashItem[]> {
 }
 
 async function send() {
+  const owner = chat;
   const typed = inputEl.value.trim();
   if (!typed) return;
+  if (editingQueued >= 0) return doneEditingQueued(false);
   if (!state.root) return toast("Open a folder first so the agent can work in it.", "error");
   const slash = typed.match(/^\/([\w-]+)\s*([\s\S]*)$/);
   if (slash) slashCache = await loadSlashCommands(state.root);
+  if (owner !== chat) return;
   const builtin = slash && !slash[2].trim() && !slashCache.some((c) => c.name === slash[1]) ? BUILTIN_COMMANDS.find((b) => b.name === slash[1]) : undefined;
   if (builtin) {
     inputEl.value = "";
@@ -843,6 +870,7 @@ async function send() {
     toast(`${shortName(modelFor(mode))} can't see images, so the image was described by name only. Pick a model with "vision" to send images.`, "info", 7000);
   }
 
+  if (owner !== chat) return;
   chat.messages.push({ id: crypto.randomUUID(), role: "user", content, display: text, ctx, images: images.length ? images : undefined });
   if (!chat.title) {
     // Placeholder until the first run finishes; then a proper title is generated (see maybeGenerateTitle).
@@ -854,7 +882,7 @@ async function send() {
   chips = [];
   includeCurrent = true;
   await ensureCheckpoints();
-  await runAgent();
+  if (chat === owner) await runAgent();
 }
 
 // ---------------- Message queue ----------------
@@ -887,13 +915,13 @@ async function runQueued(c: Chat) {
   if (queueLoops.has(c.id)) return;
   queueLoops.add(c.id);
   try {
-    while (c.queue?.length && (editingQueued < 0 || chat !== c)) {
+    while (c.queue?.length && !queuePaused(c)) {
       // Wait for this chat's own run (another chat's run doesn't block it).
       while (runs.has(c.id)) {
         await new Promise((r) => setTimeout(r, 200));
-        if (chat === c && editingQueued >= 0) return;
+        if (queuePaused(c)) return;
       }
-      if (!c.queue.length || (chat === c && editingQueued >= 0)) return;
+      if (!c.queue.length || (queuePaused(c))) return;
       const item = c.queue.shift()!;
       if (chat === c) renderQueue();
       await sendQueued(c, item);
@@ -906,8 +934,10 @@ async function runQueued(c: Chat) {
 
 /** Builds a queued message into a real user message and runs it (in chat `c`). */
 async function sendQueued(c: Chat, item: Queued) {
+  const owner = c;
   const atts: Ctx[] = item.ctx.map((x) => ({ ...x }));
   let content = item.text;
+  if (item.currentRef) content += "\n\n<current_file path=" + JSON.stringify(item.currentRef) + " />";
   const images: string[] = [];
   const af = activeFile();
   for (const att of atts) {
@@ -922,7 +952,7 @@ async function sendQueued(c: Chat, item: Queued) {
   if (!c.title) { c.title = item.text.slice(0, 60); titlePending = true; }
   if (chat !== c) switchChat(c); // make it visible before its run starts
   await ensureCheckpoints();
-  await runAgent();
+  if (chat === owner) await runAgent();
 }
 
 function queueItems(): Queued[] {
@@ -939,39 +969,38 @@ function removeQueued(id: string) {
 function editQueued(id: string) {
   const idx = queueItems().findIndex((q) => q.id === id);
   if (idx < 0) return;
+  beforeEdit.set(chat, captureDraft());
   editingQueued = idx;
   const item = queueItems()[idx];
   inputEl.value = item.text;
   chips = item.ctx.map((c) => ({ ...c }));
   autosize();
-  renderQueue();
-  renderChips();
+  render();
   inputEl.focus();
 }
 
 /** Saves an in-progress edit and unblocks the queue. */
-function doneEditingQueued(sendNow: boolean) {
+function doneEditingQueued(sendNow: boolean, discard = false) {
+  if (!discard && !inputEl.value.trim()) return inputEl.focus();
   const item = queueItems()[editingQueued];
   editingQueued = -1;
-  if (item) {
+  if (item && !discard) {
     item.text = inputEl.value.trim();
     item.ctx = chips.map((c) => ({ ...c }));
   }
-  inputEl.value = "";
-  autosize();
-  chips = [];
-  includeCurrent = true;
-  renderQueue();
+  restoreDraft(beforeEdit.get(chat));
+  beforeEdit.delete(chat);
+  render();
   if (sendNow && item?.text) void sendQueuedImmediately(chat, item);
   else void runQueued(chat);
 }
 
 /** Jump the queue: send this edited message next, then continue with the rest. */
 async function sendQueuedImmediately(c: Chat, item: Queued) {
-  c.queue = (c.queue ?? []).filter((q) => q.id !== item.id);
+  if (!c.queue?.includes(item)) return;
+  c.queue = [item, ...c.queue.filter(q => q !== item)];
   if (chat === c) renderQueue();
-  await sendQueued(c, item);
-  void runQueued(c);
+  if (!runs.has(c.id)) await runQueued(c);
 }
 
 /** Moves a queued message between rows (drag handle or arrows). */
@@ -995,38 +1024,39 @@ function renderQueue() {
   // Diff by row: the queue re-renders on every streaming token, and rebuilding
   // the DOM each time both flickers and swallows clicks mid-press. Rows keyed by
   // item id are reused as long as their content is unchanged.
-  const sig = (s: string) => `${items.length}|${editing}|${s}`;
+  const sig = (s: string) => `${chat.id}|${!!running()}|${items.length}|${editingQueued}|${s}`;
   const want: { key: string; build: () => HTMLElement }[] = [];
   if (editing) {
     want.push({
       key: sig("editing"),
       build: () => h("div", { class: "queue-row editing" },
         icon("edit", "queue-icon"),
-        h("span", { class: "queue-text" }, `Editing queued message ${editingQueued + 1} — the queue is paused until you finish`),
+        h("span", { class: "queue-text" }, `Paused · Editing #${editingQueued + 1}`),
         h("span", { class: "spacer" }),
+        h("button", { class: "btn small", onclick: () => doneEditingQueued(false, true) }, "Discard"),
         h("button", { class: "btn small", onclick: () => doneEditingQueued(false) }, "Save"),
-        h("button", { class: "btn small primary", onclick: () => doneEditingQueued(true) }, "Send now")),
+        h("button", { class: "btn small primary", onclick: () => doneEditingQueued(true) }, running() ? "Send next" : "Send now")),
     });
   } else {
     items.forEach((item, i) => {
       want.push({
-        key: sig(`${item.id}:${i}:${item.text.length}:${item.ctx.length}`),
+        key: sig(`${item.id}:${i}:${item.text}:${item.ctx.length}`),
         build: () => h("div", { class: "queue-row", title: item.text },
-          icon("clock", "queue-icon"),
-          h("span", { class: "queue-text" }, `${i + 1}. ${item.text}`),
+          h("span", { class: "queue-number" }, String(i + 1)),
+          h("span", { class: "queue-text" }, item.text),
           h("span", { class: "spacer" }),
           i > 0 ? iconButton("arrow-up", "Move up", () => moveQueued(item.id, -1)) : null,
           i < items.length - 1 ? iconButton("arrow-down", "Move down", () => moveQueued(item.id, 1)) : null,
           iconButton("edit", "Edit (pauses the queue)", () => editQueued(item.id)),
           iconButton("trash", "Remove from queue", () => removeQueued(item.id)),
-          h("button", { class: "btn small", onclick: () => void sendQueuedImmediately(chat, item) }, "Send now")),
+          h("button", { class: "btn small", onclick: () => void sendQueuedImmediately(chat, item) }, running() ? "Send next" : "Send now")),
       });
     });
     if (items.length) {
       want.push({
         key: sig("note"),
         build: () => h("div", { class: "queue-note muted" },
-          `${items.length} message${items.length > 1 ? "s" : ""} queued — they run after the current turn${editing ? " (paused while editing)" : ""}`),
+          `Up next · ${items.length} queued`),
       });
     }
   }
@@ -1060,6 +1090,7 @@ async function runAgent(modelOverride?: string) {
   const c = chat;
   const ac = new AbortController();
   runs.set(c.id, ac);
+  beginTiming(c.id);
   const model = modelOverride || modelFor(mode);
   const signal = ac.signal;
   const prevCtx = runCtx;
@@ -1093,6 +1124,7 @@ async function runAgent(modelOverride?: string) {
   } finally {
     ctx.approval?.resolve(false);
     runCtx = prevCtx;
+    endTiming(c);
     runs.delete(c.id);
     await hashTouchedFiles(c);
     saveChats();
@@ -1102,7 +1134,7 @@ async function runAgent(modelOverride?: string) {
   await maybeGenerateTitle(c);
   // The queue waits for the turn to end, then runs the next message (paused while one is being edited).
   // After a manual Stop the queue stays put — the user decides when to continue.
-  if (editingQueued < 0 && !signal.aborted) void runQueued(c);
+  if (!queuePaused(c) && !signal.aborted) void runQueued(c);
 }
 
 /** One turn through the Claude Code CLI (see claudeCode.ts); resumes the chat's Claude session when in sync. */
@@ -1248,7 +1280,7 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
   while (step < budget) {
     step++;
     if (fixed.refresh) ({ sys, tools } = fixed.refresh());
-    const assistant: UIMsg = { role: "assistant", content: "", tool_calls: [] };
+    const assistant: UIMsg = { replyModel: model, role: "assistant", content: "", tool_calls: [] };
     msgs.push(assistant);
     render();
     let usage: Usage | null = null;
@@ -1294,6 +1326,10 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
       if (!assistant.tool_calls.length) delete assistant.tool_calls;
       assistant.cost = noteUsage(model, usage);
       c.cost += assistant.cost;
+      if (usage) {
+        const u = usage as Usage;
+        assistant.tokens = { input: u.prompt_tokens ?? 0, output: u.completion_tokens ?? 0, cached: u.prompt_tokens_details?.cached_tokens };
+      }
       if (usage && tFirst) {
         const u = usage as Usage;
         recordModelStats(model, { ttftMs: tFirst - t0, outTokens: u.completion_tokens, genMs: performance.now() - tFirst, cost: assistant.cost });
@@ -1602,9 +1638,12 @@ function render() {
   // churn the DOM (and eat clicks) on every streaming frame.
   if (running() && (last?.role !== "assistant" || (!last.content && !last.reasoning && !last.tool_calls?.length) || pendingApproval())) {
     const q = queueItems().length;
-    thinkingEl.textContent = "";
-    thinkingEl.append(icon("sparkle"), h("span", { class: "dots" }),
-      pendingApproval() ? "Waiting for your approval" : q ? `Working… (+${q} queued)` : "Working…");
+    const waiting = !!pendingApproval();
+    const label = waiting ? "Waiting for your approval" : q ? "Working · " + q + " queued" : "Working";
+    if (thinkingEl.textContent !== label) {
+      thinkingEl.replaceChildren(waiting ? icon("bell") : workWave(), label);
+    }
+    thinkingEl.classList.remove("hidden");
     els.push(thinkingEl);
   }
   // Only rewrite the DOM when something actually changed: re-applying identical
@@ -1623,8 +1662,8 @@ function render() {
     sendBtn.title = running() ? "Stop (Esc)" : "Send (Enter)";
     sendBtn.classList.toggle("stop", !!running());
   }
-  costEl.textContent = chat.cost ? formatCost(chat.cost) : "";
-  costEl.title = "Cost of this chat";
+  renderModeSeg();
+  activity.update();
   updateCompactHint();
   updateCtxMeter();
   renderChatTabs();
@@ -1663,6 +1702,14 @@ function renderChatTabs() {
   const byId = new Map(list.map((c) => [c.id, c]));
   const tabs = order.map((id) => byId.get(id)!).filter(Boolean);
   const label = (c: Chat) => c.title || (c.messages.length ? "Untitled" : "New Chat");
+  const restore = rootEl.querySelector<HTMLElement>(".chat-restore");
+  const name = label(chat);
+  if (restore && restore.getAttribute("aria-label") !== "Restore chat · " + name) {
+    restore.setAttribute("aria-label", "Restore chat · " + name);
+    restore.querySelector(".restore-label")!.textContent = name;
+  }
+  const reveal = chatTabsEl.dataset.active !== chat.id;
+  chatTabsEl.dataset.active = chat.id;
   const sig = tabs.map((c) => `${c.id}:${c.title}:${runs.has(c.id) ? 1 : 0}:${c.id === chat.id ? 1 : 0}`).join("|");
   if (chatTabsEl.dataset.sig === sig) return;
   chatTabsEl.dataset.sig = sig;
@@ -1673,24 +1720,64 @@ function renderChatTabs() {
     const tab = h("div", { class: `chat-tab ${active ? "active" : ""}`, title: label(c) },
       h("span", { class: "chat-tab-label", onclick: () => switchChat(c) }, label(c) + (busy ? " ●" : "")),
       h("span", { class: "chat-tab-close", title: "Close tab (chat is kept in history)", onclick: (e: MouseEvent) => { e.stopPropagation(); closeChatTab(c); } }, "×"));
+    tab.dataset.id = c.id;
+    const grip = tab.querySelector<HTMLElement>(".chat-tab-label")!;
+    grip.onpointerdown = e => {
+      if (e.button !== 0) return;
+      const start = e.clientX;
+      let dragging = false;
+      grip.setPointerCapture(e.pointerId);
+      grip.onpointermove = move => {
+        if (!dragging && Math.abs(move.clientX - start) < 5) return;
+        dragging = true;
+        tab.classList.add("moving");
+        const x = move.clientX;
+        const bounds = chatTabsEl.getBoundingClientRect();
+        if (x < bounds.left + 20) chatTabsEl.scrollLeft -= 12;
+        if (x > bounds.right - 20) chatTabsEl.scrollLeft += 12;
+        const others = Array.from(chatTabsEl.children).filter(el => el !== tab);
+        const next = others.find(el => {
+          const rect = el.getBoundingClientRect();
+          return x < rect.left + rect.width / 2;
+        }) ?? null;
+        if (next !== tab.nextElementSibling) {
+          chatTabsEl.insertBefore(tab, next);
+          grip.setPointerCapture(move.pointerId);
+        }
+      };
+      const finish = () => {
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+        if (!dragging) return;
+        tab.classList.remove("moving");
+        const ids = Array.from(chatTabsEl.children, el => (el as HTMLElement).dataset.id!);
+        store.set(orderKey, ids);
+        const suppress = (click: MouseEvent) => click.stopImmediatePropagation();
+        grip.addEventListener("click", suppress, true);
+        setTimeout(() => grip.removeEventListener("click", suppress, true), 0);
+      };
+      grip.onpointerup = grip.onpointercancel = finish;
+    };
     // Middle-click closes the tab (prevent autoscroll, which would otherwise fire).
     tab.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
     tab.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); closeChatTab(c); } });
     chatTabsEl.append(tab);
+    if (active && reveal) requestAnimationFrame(() => tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
   }
 }
 
 /** Switches tabs. The previous chat's run keeps going in the background —
  *  runs belong to their chat, so switching never stops anything. */
 function switchChat(c: Chat) {
+  closeHistory();
   if (c.id === chat.id) return;
   subView = null;
   setTabClosed(c.id, false); // opening a chat (from history or a queue) shows its tab again
+  drafts.set(chat, captureDraft());
   saveChats();
   chat = c;
   cpsLoadedFor = "";
   cps = {};
-  editingQueued = -1;
+  restoreDraft();
   if (state.root) store.set(lastChatKey(), c.id);
   repairMessages(c.messages);
   changes.clear();
@@ -1754,6 +1841,37 @@ function emptyState() {
     h("div", { class: "muted small" }, "@ to attach files · Shift+Tab switches mode · Ctrl+K edits inline"));
 }
 
+/** Copy the transcript through a visible message, including its tool responses. */
+function forkTranscript(messages: UIMsg[], selected: UIMsg): UIMsg[] {
+  const index = messages.indexOf(selected);
+  if (index < 0) return [];
+  let end = index + 1;
+  while (messages[end]?.role === "tool") end++;
+  const copy = structuredClone(messages.slice(0, end));
+  for (const m of copy) {
+    m.inherited = true;
+    if (m.id) m.id = crypto.randomUUID();
+  }
+  return copy;
+}
+
+function forkButton(message: UIMsg) {
+  const button = iconButton("repo-forked", "Fork from here", () => {
+    const transcript = forkTranscript(chat.messages, message);
+    if (!transcript.length) return;
+    const title = chat.title || "Chat";
+    newChat();
+    chat.title = "Fork · " + title.replace(/^Fork · /, "");
+    chat.messages = transcript;
+    repairMessages(chat.messages);
+    saveChats();
+    render();
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }, "fork-chat");
+  button.setAttribute("aria-label", "Fork from here");
+  return button;
+}
+
 function userEl(m: UIMsg) {
   const cpFiles = m.id ? cps[m.id] ?? [] : [];
   return h("div", { class: "msg user" },
@@ -1763,6 +1881,7 @@ function userEl(m: UIMsg) {
       m.ctx?.length ? h("div", { class: "msg-ctx" }, ...m.ctx.map((c) => chipEl(c, null))) : null,
       h("div", { class: "msg-text" }, m.display ?? m.content ?? "")),
     h("div", { class: "msg-actions" },
+      forkButton(m),
       cpFiles.length ? iconButton("discard", `Restore workspace to before this message (${cpFiles.length} file${cpFiles.length > 1 ? "s" : ""} changed)`, () => void restoreCheckpoint(m)) : null,
       iconButton("edit", "Edit & resend", () => editUserMessage(m))));
 }
@@ -1820,10 +1939,16 @@ function subsOf(turn: UIMsg[]): Record<string, UIMsg[]> {
   return out;
 }
 
+function workWave() {
+  return h("span", { class: "work-wave", "aria-hidden": "true" },
+    ...Array.from({ length: 5 }, () => h("i")));
+}
+
 function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg, subs: Record<string, UIMsg[]>) {
+  const replyModel = msgs.find(m => m.replyModel)?.replyModel;
   // Avatar + label + inner column keep turns visually distinct from user turns.
   const main = h("div", { class: "msg-main" },
-    h("div", { class: "msg-who ai" }, "Agent"));
+    h("div", { class: "msg-who ai" }, replyModel ? shortName(replyModel) : "Assistant"));
   const el = h("div", { class: "msg assistant" },
     h("div", { class: "msg-avatar ai" }, icon("sparkle")),
     main);
@@ -1871,6 +1996,9 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
     }
   }
   flush();
+  const endpoint = msgs[msgs.length - 1];
+  const currentTurn = msgs.includes(last) || msgs.some(m => m.tool_calls?.some(t => results.get(t.id) === last));
+  if (!running() || !currentTurn) main.append(forkButton(endpoint));
   const cost = msgs.reduce((s, m) => s + (m.cost ?? 0), 0);
   if (cost && !(running() && msgs.includes(last))) main.append(h("div", { class: "msg-cost", title: "Cost of this response" }, formatCost(cost)));
   return el;
@@ -1952,7 +2080,7 @@ function processGroup(items: ProcItem[], subs?: Record<string, UIMsg[]>) {
   const failed = items.some((i) => i.kind === "tool" && i.result && /^(Error|The user declined|Cancelled)/.test(i.result.content ?? ""));
   const reviewable = firstReviewedEdit(items);
   const head = h("div", { class: "proc-head", onclick: () => { isOpen ? expanded.delete(key) : expanded.add(key); render(); } },
-    active ? icon("loading", "codicon-modifier-spin") : icon(isOpen ? "chevron-down" : "chevron-right"),
+    active ? (pendingApproval() ? icon("bell") : workWave()) : icon(isOpen ? "chevron-down" : "chevron-right"),
     h("span", { class: `proc-label${active ? " active" : ""}` }, active ? activeLabel(active) + "…" : processSummary(items)),
     failed && !active ? icon("warning", "err") : null,
     reviewable ? h("button", { class: "btn small", onclick: (e: MouseEvent) => { e.stopPropagation(); const c = changes.get(toolPathKey(reviewable.t)); if (c) void reviewChange(c); } }, icon("diff"), " Review") : null);
@@ -2151,16 +2279,12 @@ function setMode(m: Mode) {
   bus.emit("chat-mode");
 }
 
-/** Updates the mode dropdown's icon + color accent to the active mode. */
 function renderModeSeg() {
-  if (!modeSel || !modeIconEl) return;
-  modeSel.dataset.mode = mode;
-  modeIconEl.className = `mode-icon ${mode}`;
-  const ic = mode === "agent" ? "tools" : mode === "plan" ? "checklist" : "question";
-  const cur = modeIconEl.querySelector(".codicon");
-  if (cur?.classList.contains(`codicon-${ic}`)) return;
-  clear(modeIconEl);
-  modeIconEl.append(icon(ic));
+  if (!modeWrapEl) return;
+  for (const button of modeWrapEl.querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
+  }
+  inputEl.placeholder = editingQueued >= 0 ? "Edit follow-up…" : running() ? "Queue a follow-up…" : mode === "ask" ? "Ask about your code…" : mode === "plan" ? "What should we plan?" : "Describe a change…";
 }
 /** Id of the most recent call to `name` in this chat (older plans/checklists render as superseded). */
 function latestCallId(name: string): string | undefined {
@@ -2578,19 +2702,36 @@ function renderChips() {
     chipsEl.append(chipEl(c, () => { includeCurrent = false; renderChips(); }, true));
   }
   chips.forEach((c, i) => chipsEl.append(chipEl(c, () => { chips.splice(i, 1); renderChips(); })));
-  chipsEl.append(h("button", { class: "chip add", title: "Attach files or folders: type @ (or @/ to browse), drag them here, or paste", onclick: () => attachFile() }, icon("mention")));
+  chipsEl.append(h("button", { class: "chip add", title: "Attach files or folders: type @ (or @/ to browse), drag them here, or paste", onclick: () => attachWorkspaceFile() }, icon("mention")));
   if (af && !includeCurrent) chipsEl.append(h("button", { class: "chip add", title: "Include current file", onclick: () => { includeCurrent = true; renderChips(); } }, icon("add"), basename(af.path)));
 }
 
 async function attachFile() {
-  const res = await pickFile("Attach a file to the chat");
-  if (res) addAttachments([await attachmentForPath(res.path)]);
+  const owner = chat;
+  try {
+    const paths = await openFiles({ multiple: true, title: "Attach files" });
+    if (paths) await attachPaths(owner, paths);
+  } catch (err) { toast(String(err), "error"); }
   inputEl.focus();
 }
 
-function addAttachments(list: (Ctx | null)[]) {
-  for (const a of list) if (a && !chips.some((c) => sameCtx(c, a))) chips.push(a);
-  renderChips();
+async function attachPaths(owner: Chat, paths: string[]) {
+  const list = await Promise.all(paths.map(path => attachmentForPath(path)));
+  addAttachments(list, owner);
+}
+
+async function attachWorkspaceFile() {
+  const owner = chat;
+  const res = await pickWorkspaceFile("Attach a file to the chat");
+  if (res) await attachPaths(owner, [res.path]);
+  inputEl.focus();
+}
+
+function addAttachments(list: (Ctx | null)[], owner = chat) {
+  const target = owner === chat ? chips : drafts.get(owner)?.chips;
+  if (!target) return;
+  for (const a of list) if (a && !target.some(c => sameCtx(c, a))) target.push(a);
+  if (owner === chat) { renderChips(); updateCtxMeter(); }
 }
 
 function autosize() {
@@ -2634,7 +2775,9 @@ function updateCtxMeter() {
   // Measure what the next request will contain: the running summary stands in
   // for every message before the fold point (exactly as compactMessages sends it).
   const msgs = summarizedView(chat.messages, chat).view;
-  const { used, budget, pct } = contextUsage(model, sysForMeter, msgs);
+  const draft = [inputEl.value, ...chips.map(c => c.text ?? "")].join("");
+  const { used, budget, pct } = contextUsage(model, sysForMeter, draft ? [...msgs, { role: "user", content: draft }] : msgs);
+  ctxMeterEl.setAttribute("aria-valuenow", String(pct));
   const C = 2 * Math.PI * 8;
   const ring = ctxMeterEl.querySelector<SVGCircleElement>(".ctx-ring-fg");
   if (ring) ring.style.strokeDashoffset = String(C * (1 - pct / 100));
@@ -2668,6 +2811,7 @@ function retry(m: UIMsg) {
 let namesRequested = false;
 function renderModelOptions() {
   if (!modelSel) return;
+  updateCtxMeter();
   clear(modelSel);
   const current = modelFor(mode);
   const models = [...new Set([current, ...state.settings["ai.models"], ...(claudeInstalled() ? CLAUDE_MODELS.map((m) => m.id) : [])])];
@@ -2709,24 +2853,25 @@ function saveChats() {
     }
     return out;
   };
-  store.set(chatsKey(), chats.map((c) => ({ ...c, messages: c.messages.map(slim) })));
+  store.set(chatsKey(), chats.filter(c => c.messages.length).map((c) => ({ ...c, messages: c.messages.map(slim) })));
 }
 
 export function newChat() {
+  closeHistory();
+  rootEl.classList.remove('chat-minimized');
   // Runs belong to their chat: opening a new tab NEVER stops the current run —
   // it keeps streaming in the background (its tab shows the ● marker).
-  chat.queue = [];
-  editingQueued = -1;
-  saveChats();
-  // An untouched "New Chat" tab from before is superseded — don't accumulate
-  // empty tabs for every + click.
-  if (!chat.messages.length && !chat.queue?.length) {
-    emptyTabs.delete(chat.id);
-    const ok = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
-    store.set(ok, store.get<string[]>(ok, []).filter((id) => id !== chat.id));
-  }
+  drafts.set(chat, captureDraft());
+  if (chats.includes(chat)) saveChats();
   const prev = chat;
   chat = newChatObj();
+  chats.push(chat);
+  restoreDraft();
+  subView = null;
+  cpsLoadedFor = "";
+  cps = {};
+  changes.clear();
+  renderChanges();
   // Editor convention: the new tab opens to the RIGHT of the previously active
   // one. Done here (at creation) rather than guessing during render.
   emptyTabs.add(chat.id);
@@ -2745,20 +2890,60 @@ export function newChat() {
   inputEl?.focus();
 }
 
-async function showHistory() {
-  const items = chats.map((c) => ({ label: c.title || "Untitled", description: `${new Date(c.created).toLocaleString()} · ${c.messages.filter((m) => m.role === "user").length} messages${c.cost ? " · " + formatCost(c.cost) : ""}`, icon: "comment-discussion", id: c.id }));
-  if (!items.length) return toast("No previous chats in this workspace.");
-  const chosen = await pick([...items, { label: "Clear chat history", description: "", icon: "trash", id: "__clear" }], { placeholder: "Open a previous chat" });
-  if (!chosen) return;
-  if (chosen.id === "__clear") {
-    if (await confirmBox("Delete all chats for this workspace?", "Delete", true)) {
-      for (const c of chats) void deleteCheckpoints(c.id);
-      chats = []; store.set(chatsKey(), []); newChat();
-    }
-    return;
+function closeHistory() {
+  rootEl?.querySelector(".thread-history")?.remove();
+  rootEl?.classList.remove("history-open");
+}
+
+function showHistory() {
+  const back = () => { closeHistory(); inputEl.focus(); };
+  if (rootEl.classList.contains("history-open")) return back();
+  const search = h("input", { type: "search", class: "field", placeholder: "Search chats", "aria-label": "Search chats" });
+  const list = h("div", { class: "history-results" });
+  const items = chats.filter(c => c.messages.length);
+  const select = (c: Chat) => { back(); switchChat(c); };
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    const matches = items.filter(c => c.title?.toLowerCase().includes(query) ||
+      c.messages.some(m => m.role === "user" && (m.display ?? m.content ?? "").toLowerCase().includes(query)));
+    list.replaceChildren(...matches.map(c => {
+      const count = c.messages.filter(m => m.role === "user").length;
+      const meta = [new Date(c.created).toLocaleString(), count + (count === 1 ? " message" : " messages")];
+      if (c.cost) meta.push(formatCost(c.cost));
+      return h("button", { class: "history-entry", onclick: () => select(c), "aria-current": String(c === chat) },
+        icon("comment-discussion"),
+        h("span", { class: "history-info" }, h("strong", null, c.title || "Untitled"), h("small", null, meta.join(" · "))),
+        c === chat ? icon("check") : icon("chevron-right"));
+    }));
+    if (!matches.length) list.append(h("p", { class: "muted" }, items.length ? "No matching chats" : "No previous chats in this workspace"));
   }
-  const chosenChat = chats.find((c) => c.id === chosen.id);
-  if (chosenChat) switchChat(chosenChat); // keeps tabs, last-open pointer and checkpoints in sync
+  search.oninput = filter;
+  const footer = h("div", { class: "history-footer" });
+  const reset = () => footer.replaceChildren(h("button", { onclick: () => {
+    footer.replaceChildren(h("span", null, "Delete all chats in this workspace?"),
+      h("button", { onclick: reset }, "Cancel"),
+      h("button", { class: "history-delete", onclick: () => {
+        if (runs.size) return toast("Wait for running chats to finish first.");
+        for (const c of chats) void deleteCheckpoints(c.id);
+        chats = [];
+        emptyTabs.clear();
+        store.set(chatsKey(), []);
+        newChat();
+      } }, "Delete all"));
+  } }, icon("trash"), "Clear chat history"));
+  if (items.length) reset();
+  const panel = h("section", { class: "thread-history", "aria-label": "Chat history" },
+    h("div", { class: "history-heading" }, iconButton("arrow-left", "Back to chat", back), "Chat history"),
+    search, list, footer);
+  panel.onkeydown = e => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); back(); }
+    if (e.target === search && !e.isComposing && e.key === "Enter") list.querySelector("button")?.click();
+    if (e.target === search && e.key === "ArrowDown") { e.preventDefault(); list.querySelector("button")?.focus(); }
+  };
+  rootEl.classList.add("history-open");
+  rootEl.append(panel);
+  filter();
+  search.focus();
 }
 
 /** Makes a loaded chat consistent: every tool call needs a result, or the next request is rejected. */
@@ -2773,6 +2958,7 @@ function repairMessages(msgs: UIMsg[]) {
 }
 
 export function onRootChanged() {
+  closeHistory();
   if (running()) stop();
   chats = store.get<Chat[]>(chatsKey(), []);
   const lastId = state.root ? store.get<string>(lastChatKey(), "") : "";
@@ -2780,7 +2966,9 @@ export function onRootChanged() {
   if (chat.id && !chats.includes(chat)) chats = [chat, ...chats];
   cpsLoadedFor = "";
   cps = {};
-  editingQueued = -1;
+  emptyTabs.clear();
+  if (!chat.messages.length) emptyTabs.add(chat.id);
+  restoreDraft();
   // One-time cleanup: older builds could leak the internal continue-prompt into
   // user messages/queues (and it kept re-sending after restarts). Purge it and
   // PERSIST the result — saveChats() only writes the active chat, so without an
@@ -2817,15 +3005,11 @@ export function initAgent(host: HTMLElement) {
   inputEl = h("textarea", { class: "chat-input", placeholder: "Ask, or describe a change… (@ files/folders, @/ to browse, drop/paste files; sends while the agent works are queued)", rows: 2, spellcheck: true });
   sendBtn = h("button", { class: "send-btn", onclick: () => (running() ? stop() : send()) });
   modelSel = h("select", { class: "select", title: "Model" });
-  // Mode dropdown wrapped with a codicon that reflects the active mode
-  // (codicons theme properly; emoji rendering varies and looks off).
-  modeSel = h("select", { class: "select mode-select", title: "Mode (Shift+Tab to cycle)" },
-    h("option", { value: "agent" }, "Agent"),
-    h("option", { value: "plan" }, "Plan"),
-    h("option", { value: "ask" }, "Ask"));
-  modeSel.dataset.mode = mode;
-  modeIconEl = h("span", { class: "mode-icon" }, icon("tools"));
-  modeWrapEl = h("div", { class: "mode-wrap" }, modeIconEl, modeSel);
+  modeWrapEl = h("div", { class: "chat-modes", role: "group", "aria-label": "Chat mode" },
+    ...(["agent", "plan", "ask"] as Mode[]).map(m => h("button", {
+      "data-mode": m, title: ({ agent: "Edit and run commands", plan: "Research and plan", ask: "Read-only questions" })[m] + " (Shift+Tab)",
+      onclick: () => { setMode(m); inputEl.focus(); },
+    }, icon(m === "agent" ? "tools" : m === "plan" ? "checklist" : "question"), m[0].toUpperCase() + m.slice(1))));
   costEl = h("span", { class: "muted small chat-cost" });
   // SVG namespace elements (the radial ring) can't go through h().
   ctxMeterEl = h("div", { class: "ctx-meter", tabindex: 0, role: "meter", "aria-label": "Context window usage" });
@@ -2849,21 +3033,29 @@ export function initAgent(host: HTMLElement) {
     else await setModelFor(mode, modelSel.value);
     renderModelOptions();
   });
-  modeSel.addEventListener("change", () => setMode(modeSel.value as Mode));
-  inputEl.addEventListener("input", () => autosize());
+  inputEl.addEventListener("input", () => { autosize(); updateCtxMeter(); });
   inputEl.addEventListener("paste", (e) => {
-    void attachmentsFromPaste(e, renderChips).then((list) => { if (list) addAttachments(list); });
+    const owner = chat;
+    void attachmentsFromPaste(e, renderChips).then((list) => { if (list) addAttachments(list, owner); });
   });
   inputEl.addEventListener("keydown", (e) => {
     notePlainPaste(e);
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
     else if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); const next = mode === "agent" ? "plan" : mode === "plan" ? "ask" : "agent"; setMode(next); }
+    else if (e.key === "Escape" && editingQueued >= 0) { e.preventDefault(); doneEditingQueued(false, true); }
     else if (e.key === "Escape" && running()) { e.preventDefault(); stop(); }
   });
 
+  activity = activityUI(ctxMeterEl, costEl, () => chat, () => !!running());
   host.append(
     h("div", { class: "chat-header" },
-      chatTabsEl = h("div", { class: "chat-tabs", onwheel: (e: WheelEvent) => { if (!e.deltaX && e.deltaY) { e.preventDefault(); chatTabsEl.scrollLeft += e.deltaY; } } }),
+      chatTabsEl = h("div", { class: "chat-tabs", onwheel: (e: WheelEvent) => {
+        if (e.ctrlKey || chatTabsEl.scrollWidth <= chatTabsEl.clientWidth) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        chatTabsEl.scrollLeft += delta * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? chatTabsEl.clientWidth : 1);
+       } }),
       iconButton("add", "New Chat (Ctrl+Shift+L)", () => newChat()),
       iconButton("fold-down", "Compact chat: summarize older turns to save tokens", () => void compactNow()),
       iconButton("history", "Chat History", () => showHistory()),
@@ -2871,11 +3063,13 @@ export function initAgent(host: HTMLElement) {
     messagesEl,
     changesEl,
     queueEl = h("div", { class: "queue hidden" }),
-    thinkingEl = h("div", { class: "thinking" }),
+    thinkingEl = h("div", { class: "thinking hidden", role: "status" }),
     compactEl = h("div", { class: "compact-hint hidden" }),
-    composerEl = h("div", { class: "composer" }, chipsEl, inputEl,
-      h("div", { class: "composer-bar" }, modeWrapEl, modelSel, h("span", { class: "spacer" }), ctxMeterEl, costEl, sendBtn)),
+    activity.preview, activity.stats,
+    composerEl = h("div", { class: "composer" }, h("div", { class: "chat-options" }, modeWrapEl, activity.toggle), chipsEl, inputEl,
+      h("div", { class: "composer-bar" }, iconButton("attach", "Attach files from your computer", attachFile), modelSel, h("span", { class: "spacer" }), sendBtn)),
   );
+  installChatWindow(host);
   initMentions(inputEl, composerEl, (a) => addAttachments([a]));
   initSlashCommands(inputEl, composerEl, slashItems);
   renderModelOptions();
@@ -2900,17 +3094,19 @@ export function initAgent(host: HTMLElement) {
   // Files/folders dropped on the chat (from Windows or Kodu's explorer; see dnd.ts).
   bus.on("chat-attach-paths", (paths) => {
     bus.emit("toggle-chat", true);
-    void Promise.all((paths as string[]).map((p) => attachmentForPath(p))).then((list) => { addAttachments(list); inputEl.focus(); });
+    void attachPaths(chat, paths as string[]);
   });
   bus.on("chat-add-file", (p) => {
     bus.emit("toggle-chat", true);
-    void attachmentForPath(p as string).then((a) => { addAttachments([a]); inputEl.focus(); });
+    void attachPaths(chat, [p as string]);
   });
   render();
 }
 
 /** Ctrl+L: open the chat and focus it, attaching the editor selection if there is one. */
 export function focusChat() {
+  closeHistory();
+  rootEl.classList.remove('chat-minimized');
   const af = activeFile();
   if (af?.selection && !af.selection.isEmpty()) {
     const sel = af.selection;

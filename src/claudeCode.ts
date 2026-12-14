@@ -215,7 +215,7 @@ function ensureHookListener() {
 
 // ---------------- Runs ----------------
 
-export type ClaudeMsg = ChatMessage & { reasoning?: string; cost?: number; error?: string };
+export type ClaudeMsg = ChatMessage & { replyModel?: string; tokens?: import("./chatActivity").Tokens; reasoning?: string; cost?: number; error?: string };
 
 export interface ClaudeTurn {
   root: string;
@@ -287,7 +287,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
   let stopped = false;
 
   const newAssistant = () => {
-    assistant = { role: "assistant", content: "", tool_calls: [] };
+    assistant = { replyModel: t.model, role: "assistant", content: "", tool_calls: [] };
     t.msgs.push(assistant);
     blockCall.clear();
     return assistant;
@@ -394,6 +394,13 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
         gotResult = true;
         if (e.session_id) t.onSession(e.session_id);
         const last = [...t.msgs].reverse().find((m) => m.role === "assistant");
+        if (last && e.usage && typeof e.usage.input_tokens === "number") {
+          const u = e.usage;
+          last.tokens = {
+            input: u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
+            output: u.output_tokens ?? 0, cached: u.cache_read_input_tokens,
+          };
+        }
         if (last) last.cost = (last.cost ?? 0) + (Number(e.total_cost_usd) || 0);
         if (e.is_error && e.subtype !== "success") {
           const target = last ?? newAssistant();

@@ -1,6 +1,6 @@
 [package]
 name = "kodu"
-version = "0.2.1"
+version = "0.3.0"
 description = "Kodu - a fast, AI-native code editor"
 edition = "2021"
 

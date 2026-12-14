@@ -89,11 +89,29 @@ function lookup(name: string): Icon {
 }
 
 /** Icon element for a file name. */
+// Devicon v2.17.0, bundled for offline use. See language-icons/LICENSE.
+const logos = import.meta.glob<string>("./language-icons/*.svg", { eager: true, query: "?url", import: "default" });
+const languages: Record<string, string> = {
+  js: "javascript", mjs: "javascript", cjs: "javascript", ts: "typescript", mts: "typescript", cts: "typescript",
+  jsx: "react", tsx: "react", py: "python", java: "java", css: "css3", html: "html5", htm: "html5",
+  sh: "bash", bash: "bash", cs: "csharp", ps1: "powershell", cpp: "cplusplus", cc: "cplusplus", hpp: "cplusplus",
+  c: "c", rs: "rust", php: "php", go: "go", kt: "kotlin", lua: "lua", swift: "swift", rb: "ruby",
+  dart: "dart", vue: "vuejs", json: "json", md: "markdown",
+};
+
 export function fileIconEl(name: string): HTMLElement {
   const icon = lookup(name);
   const el = document.createElement("span");
   el.className = "file-icon";
-  if ("badge" in icon) el.innerHTML = svgBadge(icon.badge, icon.color, icon.text ?? "#fff");
+  const lang = name.includes(".") ? languages[name.split(".").pop()!.toLowerCase()] : undefined;
+  const url = logos["./language-icons/" + lang + ".svg"];
+  if (url) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = url;
+    if (["rust", "markdown", "json", "bash"].includes(lang!)) img.className = "mono-logo";
+    el.append(img);
+  } else if ("badge" in icon) el.innerHTML = svgBadge(icon.badge, icon.color, icon.text ?? "#fff");
   else {
     const i = document.createElement("i");
     i.className = `codicon codicon-${icon.glyph}`;

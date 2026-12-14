@@ -1,5 +1,6 @@
 // Find in files (Ctrl+Shift+F) with regex / case toggles and replace-all.
 import { search as runSearch, SearchMatch, join, relDir } from "./api";
+import { fileIconEl } from "./icons";
 import { state, bus } from "./state";
 import { h, icon, iconButton, clear, debounce, escapeHtml, toast, confirmBox } from "./ui";
 import { openFile, getFileContent, setFileContent } from "./editor";
@@ -17,7 +18,7 @@ const collapsed = new Set<string>();
 export function initSearch(host: HTMLElement) {
   input = h("input", { class: "field", placeholder: "Search", spellcheck: false });
   replaceInput = h("input", { class: "field", placeholder: "Replace", spellcheck: false });
-  includeInput = h("input", { class: "field", placeholder: "files to include (e.g. src/, .ts)", spellcheck: false });
+  includeInput = h("input", { class: "field", placeholder: "Include files (e.g. src/, .ts)", spellcheck: false });
   const regexBtn = iconButton("regex", "Use Regular Expression", () => { useRegex = !useRegex; regexBtn.classList.toggle("on", useRegex); run(); });
   const caseBtn = iconButton("case-sensitive", "Match Case", () => { caseSensitive = !caseSensitive; caseBtn.classList.toggle("on", caseSensitive); run(); });
   summaryEl = h("div", { class: "search-summary" });
@@ -88,8 +89,8 @@ function render() {
     const isCollapsed = collapsed.has(path);
     const name = path.split("/").pop()!;
     const dir = relDir(path);
-    frag.append(h("div", { class: "result-file", onclick: () => { isCollapsed ? collapsed.delete(path) : collapsed.add(path); render(); } },
-      icon(isCollapsed ? "chevron-right" : "chevron-down"), h("span", { class: "result-name" }, name), h("span", { class: "muted" }, dir), h("span", { class: "count-badge" }, String(matches.length))));
+    frag.append(h("div", { class: "result-file", title: path, onclick: () => { isCollapsed ? collapsed.delete(path) : collapsed.add(path); render(); } },
+      icon(isCollapsed ? "chevron-right" : "chevron-down"), fileIconEl(name), h("span", { class: "result-name" }, name), h("span", { class: "muted" }, dir), h("span", { class: "count-badge" }, String(matches.length))));
     if (isCollapsed) continue;
     for (const m of matches) {
       const line = h("div", { class: "result-line", title: `${path}:${m.line}`, onclick: () => state.root && openFile(join(state.root, ...path.split("/")), { line: m.line, col: m.col, endCol: m.col + m.len, preview: true }) });
@@ -97,8 +98,9 @@ function render() {
       const start = m.col - 1;
       const lead = chars.slice(0, start).join("");
       const trimmed = lead.trimStart();
-      const before = trimmed.length > 40 ? "…" + trimmed.slice(-40) : trimmed;
+      const before = trimmed.length > 12 ? "…" + trimmed.slice(-12) : trimmed;
       line.innerHTML = `${escapeHtml(before)}<mark>${escapeHtml(chars.slice(start, start + m.len).join(""))}</mark>${escapeHtml(chars.slice(start + m.len).join(""))}`;
+      line.prepend(h("span", { class: "match-number" }, String(m.line)));
       frag.append(line);
     }
   }

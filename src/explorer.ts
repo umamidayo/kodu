@@ -78,6 +78,7 @@ export function initExplorer(host: HTMLElement) {
 }
 
 export async function setRoot(root: string | null) {
+  generation++; counts.clear();
   children.clear();
   expanded.clear();
   selected = null;
@@ -88,15 +89,57 @@ export async function setRoot(root: string | null) {
   render();
 }
 
+// Count direct files only. Limit background reads to folders near the viewport.
+const counts = new Map<string, number>();
+let generation = 0;
+let running = 0;
+const waiting = new Set<HTMLElement>();
+function pumpCounts() {
+  while (running < 3 && waiting.size) {
+    const el = waiting.values().next().value!;
+    waiting.delete(el);
+    if (!el.isConnected) continue;
+    const dir = el.dataset.folder!;
+    const epoch = generation;
+    running++;
+    fs.readDir(dir).then(entries => {
+      if (epoch !== generation) return;
+      const count = entries.filter(item => !item.is_dir).length;
+      counts.set(k(dir), count);
+      el.textContent = String(count);
+    }).catch(() => {}).finally(() => { running--; pumpCounts(); });
+  }
+}
+const visibleFolders = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const el = entry.target as HTMLElement;
+    if (entry.isIntersecting) {
+      waiting.add(el);
+      visibleFolders.unobserve(el);
+    }
+  }
+  pumpCounts();
+}, { rootMargin: "80px" });
+
+function folderCount(path: string) {
+  const count = counts.get(k(path));
+  const el = h("span", { class: "folder-count", "data-folder": path, title: "Files directly in this folder" }, count?.toString() ?? "");
+  if (count === undefined) visibleFolders.observe(el);
+  return el;
+}
+
 async function load(dir: string) {
   try {
-    children.set(k(dir), await fs.readDir(dir));
+    const entries = await fs.readDir(dir);
+    children.set(k(dir), entries);
+    counts.set(k(dir), entries.filter(item => !item.is_dir).length);
   } catch {
     children.delete(k(dir));
   }
 }
 
 async function refreshAll() {
+  generation++; counts.clear();
   if (!state.root) return;
   await Promise.all([...expanded].map((d) => children.has(d) || d === k(state.root!) ? load(findPath(d) ?? d) : null));
   render();
@@ -186,6 +229,7 @@ function render() {
   // the first click after visiting another sidebar panel). Defer instead.
   if (pointerDown) { renderPending = true; return; }
   renderPending = false;
+  visibleFolders.disconnect(); waiting.clear();
   clear(treeEl);
   if (!state.root) {
     treeEl.append(h("div", { class: "empty-view" }, h("p", null, "You have not yet opened a folder."), h("button", { class: "btn primary", onclick: () => bus.emit("open-folder") }, "Open Folder")));
@@ -217,6 +261,7 @@ function render() {
         e.is_dir ? folderIconEl(e.name, isOpen) : fileIconEl(e.name),
         h("span", { class: "row-label" }, e.name),
         st ? h("span", { class: "git-badge" }, e.is_dir ? "•" : st) : null,
+        e.is_dir ? folderCount(e.path) : null,
       );
       frag.append(row);
       if (e.is_dir && isOpen) walk(e.path, depth + 1);
@@ -399,7 +444,7 @@ function onKey(e: KeyboardEvent) {
   else if (e.key === "End") { e.preventDefault(); moveBy(rows.length); }
   else if (e.key === "PageDown" || e.key === "PageUp") {
     e.preventDefault();
-    const page = Math.max(1, Math.floor(treeEl.clientHeight / (rows[0]?.offsetHeight || 22)) - 1);
+    const page = Math.max(1, Math.floor(treeEl.clientHeight / (rows[0]?.offsetHeight || 32)) - 1);
     moveBy(e.key === "PageDown" ? page : -page);
   } else if (e.key.length === 1 && !ctrl && !e.altKey && /\S/.test(e.key)) {
     // Type to jump: select the next row whose name starts with the typed letters.

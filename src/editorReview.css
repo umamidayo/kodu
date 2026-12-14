@@ -1,0 +1,92 @@
+:is(.tree, .scm-body, .search-results) { padding: 4px 5px 12px; }
+:is(.tree .row, .scm-body .row, .scm-section-header, .result-file, .result-line) { height: 32px; gap: 7px; border-radius: 7px; }
+.tree .row.selected { outline: none; background: color-mix(in srgb, var(--accent) 17%, transparent); box-shadow: inset 3px 0 var(--accent); }
+.folder-count, :is(.scm-body,.search-results) .count-badge { min-width: 15px; text-align: right; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.file-icon img { width: 100%; height: 100%; object-fit: contain; }
+:root:not([data-theme="light"]) .mono-logo { filter: invert(1); }
+.activity .act { width: 40px; height: 40px; margin: 3px 0; border-radius: 8px; border: none; }
+.activity .act .codicon { font-size: 20px; }
+.activity .act.active { background: color-mix(in srgb, var(--accent) 18%, transparent); box-shadow: inset 3px 0 var(--accent); }
+.activity .act-badge { right: 0; bottom: 1px; }
+.tabs .tab { position: relative; border: 0; }
+.tabs .tab.active::after { content: ""; position: absolute; bottom: 0; inset-inline: 5px; height: 2px; background: var(--accent); pointer-events: none; }
+.editor-tab-bar { display: flex; align-items: center; background: var(--bg-side); min-width: 0; }
+.editor-tab-bar .tabs { flex: 1; min-width: 0; }
+:root[data-theme="light"] .review-sheet { --review-shade: #fff; }
+.review-sheet { position: absolute; z-index: 12; }
+.review-trigger[hidden], .review-sheet[hidden] { display: none; }
+.review-trigger.icon-btn { height: 31px; min-width: 40px; width: auto; padding: 0 7px; gap: 4px; margin: 0 7px; font-size: 12px; border-radius: 7px; color: var(--fg-strong); background: color-mix(in srgb, var(--accent) 24%, var(--bg-popup)); }
+.review-sheet { left: 0; width: max-content; box-sizing: border-box; max-height: calc(100% - 16px); display: flex; flex-direction: column; background: color-mix(in srgb, var(--bg-side) 65%, var(--review-shade, #0e1015)); backdrop-filter: blur(22px) saturate(75%); color: var(--fg-strong); box-shadow: 0 14px 36px #0003; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; transform-origin: top left; }
+.review-sheet header, .review-sheet footer { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; flex: none; }
+.review-sheet footer { justify-content: flex-end; }
+.review-sheet strong { min-width: 0; overflow-wrap: anywhere; margin-right: auto; font-size: 13px; font-weight: 500; }
+.review-sheet .icon-btn { width: 36px; height: 36px; border-radius: 8px; }
+.review-sheet button .codicon, .review-trigger .codicon { font-size: 19px; }
+.review-sheet .icon-btn[hidden] { display: none; }
+.review-body { min-width: 0; overflow: auto; overscroll-behavior: contain; }
+.review-body > div { width: max-content; min-width: 100%; box-sizing: border-box; padding: 10px 14px; border-left: 3px solid currentColor; background: color-mix(in srgb, currentColor 6%, transparent); }
+.review-old { color: color-mix(in srgb, var(--git-c) 75%, var(--fg-strong)); }
+.review-old.review-added { color: var(--muted); border-left-color: var(--git-u); background: transparent; }
+.review-body small { font: 12px "Segoe UI", sans-serif; }
+.review-body pre { color: var(--fg); margin: 5px 0 0; tab-size: 2; white-space: pre; overflow-wrap: normal; word-break: normal; user-select: text; cursor: text; }
+.review-revert { display: flex; align-items: center; gap: 7px; border: 0; border-radius: 7px; background: none; color: var(--fg-strong); padding: 9px 13px; min-height: 38px; font-size: 14px; cursor: pointer; }
+.review-revert:hover { background: var(--bg-hover); }
+@media (prefers-reduced-motion: no-preference) {
+  .tabs .tab-enter.active::after { animation: tab-underline 170ms ease-out; }
+  .review-sheet { animation: review-unfold 190ms ease-out; }
+}
+@keyframes tab-underline { from { transform: scaleX(.12); } }
+@keyframes review-unfold { from { opacity: 0; transform: translateY(-6px) scaleY(.94); } }
+
+/* Monaco paints whole-line decorations behind the syntax and selection layers. */
+.monaco-editor .review-active-lines {
+  background: color-mix(in srgb, var(--git-u) 17%, transparent);
+}
+.monaco-editor .review-line-marker { border-left: 3px solid var(--git-u); }
+.monaco-editor .review-gap-before { box-shadow: inset 0 2px var(--git-c); }
+.monaco-editor .review-gap-after { box-shadow: inset 0 -2px var(--git-c); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .review-pulse .monaco-editor .review-active-lines {
+    animation: review-pulse 740ms ease-in-out;
+  }
+}
+@keyframes review-pulse {
+  0%, 100% { background-color: color-mix(in srgb, var(--git-u) 17%, transparent); }
+  32% { background-color: color-mix(in srgb, var(--git-u) 39%, transparent); }
+}
+
+/* Shared sidebar rhythm and controls */
+.sidebar :is(.search-form,.commit-box) { padding:4px 11px 10px; gap:7px; }
+.sidebar :is(.search-form,.commit-box) .field {
+  min-width:0; border:1px solid transparent; border-radius:9px;
+  background:color-mix(in srgb,var(--fg-strong) 7%,transparent);
+  font-size:13px; line-height:18px; padding:7px 10px;
+}
+.sidebar :is(.search-form,.commit-box) .field:focus {
+  border-color:color-mix(in srgb,var(--accent) 70%,transparent);
+  background:var(--bg-input);
+}
+.sidebar .commit-box .commit-input { padding-right:36px; width:100%; min-height:38px; field-sizing:content; overflow-y:auto; overflow-wrap:anywhere; }
+.commit-input-wrap .commit-ai { top:5px; right:5px; color:color-mix(in srgb,var(--accent) 65%,var(--fg-strong)); }
+.sidebar :is(.field-row,.commit-actions) { gap:5px; }
+.sidebar .commit-box .btn { min-height:32px; border-radius:9px; border:0; }
+.sidebar .commit-actions .btn:last-child { min-width:36px; }
+.sidebar .search-form .icon-btn { flex:none; width:27px; height:30px; border-radius:8px; }
+.sidebar .search-form .icon-btn.on { background:color-mix(in srgb,var(--accent) 22%,transparent); outline:0; }
+.sidebar :is(.scm-body,.search-results) .count-badge {
+  flex:none; padding:0; background:none; font-weight:500; color:var(--muted);
+}
+.scm-body .scm-section-header { text-transform:none; font-size:13px; padding:0 8px; }
+.scm-body .scm-row { padding-left:8px; }
+.scm-body .scm-row .twisty { display:none; }
+.scm-body .git-badge { min-width:16px; text-align:center; font-weight:600; font-size:11px; }
+.scm-body .scm-section + .scm-section { margin-top:6px; }
+.search-results .result-name { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.search-results .result-file .muted { min-width:0; }
+.search-results .result-line { padding-left:8px; line-height:32px; }
+.match-number { display:inline-block; min-width:3ch; margin-right:10px; text-align:right; font-variant-numeric:tabular-nums; color:var(--muted); }
+.search-results mark { background:color-mix(in srgb,var(--accent) 32%,transparent); color:var(--fg-strong); border:0; border-radius:3px; }
+@media (prefers-reduced-motion:no-preference) {
+  .sidebar :is(.scm-section-header,.scm-row,.history-row,.result-file,.result-line,.field,.btn) { transition:background-color 140ms ease, border-color 140ms ease; }
+}
