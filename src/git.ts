@@ -27,6 +27,7 @@ export const gitState = {
 
 let host: HTMLElement;
 let bodyEl: HTMLElement;
+let commitBox: HTMLElement;
 let msgInput: HTMLTextAreaElement;
 let busy = "";
 const collapsedSections = new Set<string>(["history"]);
@@ -46,6 +47,9 @@ export function initGit(el: HTMLElement) {
     msgInput.style.height = "auto";
     msgInput.style.height = Math.min(200, msgInput.scrollHeight) + "px";
   });
+  commitBox = h("div", { class: "commit-box" },
+    h("div", { class: "commit-input-wrap" }, msgInput,
+      iconButton("sparkle", "Generate commit message with AI", () => generateMessage(), "commit-ai")));
   bodyEl = h("div", { class: "scm-body" });
   host.append(
     h("div", { class: "view-header" }, h("span", { class: "view-title-text" }, "SOURCE CONTROL"), h("span", { class: "spacer" }),
@@ -131,7 +135,14 @@ async function loadHistory() {
 
 function render() {
   if (!bodyEl) return;
-  clear(bodyEl);
+  // Detaching the textarea during a status refresh drops focus and interrupts typing.
+  if (state.root && gitState.isRepo) {
+    if (commitBox.parentElement !== bodyEl) bodyEl.replaceChildren(commitBox);
+    while (commitBox.nextSibling) commitBox.nextSibling.remove();
+    while (commitBox.childElementCount > 1) commitBox.lastElementChild!.remove();
+  } else {
+    clear(bodyEl);
+  }
   if (!state.root) { bodyEl.append(h("div", { class: "empty-view" }, "Open a folder to use source control.")); return; }
   if (!gitState.isRepo) {
     bodyEl.append(h("div", { class: "empty-view" }, h("p", null, "This folder is not a git repository."),
@@ -141,16 +152,15 @@ function render() {
   const total = gitState.staged.length + gitState.unstaged.length + gitState.conflicts.length;
   const commitLabel = gitState.staged.length ? "Commit" : gitState.unstaged.length ? "Commit All" : "Commit";
   const syncLabel = gitState.ahead || gitState.behind ? `Sync ${gitState.behind ? gitState.behind + "↓ " : ""}${gitState.ahead ? gitState.ahead + "↑" : ""}` : "";
-  bodyEl.append(
-    h("div", { class: "commit-box" },
-      h("div", { class: "commit-input-wrap" }, msgInput,
-        iconButton("sparkle", "Generate commit message with AI", () => generateMessage(), "commit-ai")),
-      h("div", { class: "commit-actions" },
-        h("button", { class: "btn primary grow", disabled: !!busy || !total, onclick: () => commit() }, busy === "commit" ? icon("loading", "codicon-modifier-spin") : icon("check"), ` ${commitLabel}`),
-        h("button", { class: "btn primary", title: "Commit & Push", disabled: !!busy || !total, onclick: () => commit(true) }, icon("cloud-upload"))),
-      syncLabel || !gitState.upstream ? h("button", { class: "btn grow", disabled: !!busy, onclick: () => sync(syncLabel ? "sync" : "push") },
-        busy === "sync" || busy === "push" || busy === "pull" ? icon("loading", "codicon-modifier-spin") : icon(gitState.upstream ? "sync" : "cloud-upload"), " ", syncLabel || "Publish Branch") : null),
+  commitBox.append(
+    h("div", { class: "commit-actions" },
+      h("button", { class: "btn primary grow", disabled: !!busy || !total, onclick: () => commit() }, busy === "commit" ? icon("loading", "codicon-modifier-spin") : icon("check"), ` ${commitLabel}`),
+      h("button", { class: "btn primary", title: "Commit & Push", disabled: !!busy || !total, onclick: () => commit(true) }, icon("cloud-upload"))),
   );
+  if (syncLabel || !gitState.upstream) {
+    commitBox.append(h("button", { class: "btn grow", disabled: !!busy, onclick: () => sync(syncLabel ? "sync" : "push") },
+      busy === "sync" || busy === "push" || busy === "pull" ? icon("loading", "codicon-modifier-spin") : icon(gitState.upstream ? "sync" : "cloud-upload"), " ", syncLabel || "Publish Branch"));
+  }
   if (gitState.conflicts.length) {
     const s = section("conflicts", "Merge Changes", gitState.conflicts, "unstaged");
     // "Stage all resolved" is only meaningful once every conflict file has no markers left.

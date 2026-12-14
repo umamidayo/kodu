@@ -19,7 +19,7 @@ import { contentHash, loadCheckpoints, saveCheckpoints, deleteCheckpoints, planR
 
 // ---------------- Checkpoints ----------------
 
-/** Per-chat checkpoint data; loaded on chat switch, saved after each run. */
+/** Per-chat checkpoint data: loaded on chat switch, saved after each run. */
 let cps: ChatCheckpoints = {};
 let cpsLoadedFor = "";
 let cpsGen = 0; // bumped on every change so the render cache knows to redraw
