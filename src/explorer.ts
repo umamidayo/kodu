@@ -12,7 +12,7 @@ let selected: string | null = null;
 let gitStatus = new Map<string, string>(); // relative path -> status letter
 let treeEl: HTMLElement;
 let titleEl: HTMLElement;
-// Click-vs-rebuild guard: set between pointerdown and pointerup on the tree.
+// Click-vs-rebuild guard: set from pointerdown through click on the tree.
 let pointerDown = false;
 let renderPending = false;
 /** Files cut or copied in the explorer, waiting for Ctrl+V. */
@@ -35,12 +35,24 @@ export function initExplorer(host: HTMLElement) {
   );
   treeEl = h("div", { class: "tree", tabIndex: 0 });
   treeEl.addEventListener("keydown", onKey);
-  treeEl.addEventListener("pointerdown", () => { pointerDown = true; });
-  window.addEventListener("pointerup", () => {
+  // Keep the original row mounted through click, which fires AFTER pointerup.
+  // A release outside the tree or a drag may produce no click at all.
+  let releaseTimer: number | undefined;
+  const finishPointer = () => {
+    window.clearTimeout(releaseTimer);
     pointerDown = false;
-    if (renderPending) render(); // apply a render that was deferred mid-click
+    if (renderPending) render();
+  };
+  treeEl.addEventListener("pointerdown", () => {
+    window.clearTimeout(releaseTimer);
+    pointerDown = true;
   });
-  window.addEventListener("pointercancel", () => { pointerDown = false; });
+  window.addEventListener("pointerup", () => {
+    if (pointerDown) releaseTimer = window.setTimeout(finishPointer, 0);
+  }, true);
+  window.addEventListener("click", finishPointer);
+  window.addEventListener("pointercancel", finishPointer, true);
+  window.addEventListener("blur", finishPointer);
   treeEl.addEventListener("contextmenu", (e) => {
     if (e.target === treeEl && state.root) { e.preventDefault(); showMenu(e, { name: basename(state.root), path: state.root, is_dir: true }); }
   });
@@ -170,7 +182,7 @@ function refreshGitDecorations() {
 
 function render() {
   // Never rebuild the tree while a mouse button is down: replacing row elements
-  // between pointerdown and mouseup swallows the click (files wouldn't open on
+  // between pointerdown and click swallows the click (files wouldn't open on
   // the first click after visiting another sidebar panel). Defer instead.
   if (pointerDown) { renderPending = true; return; }
   renderPending = false;
