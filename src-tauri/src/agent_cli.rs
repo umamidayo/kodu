@@ -149,7 +149,30 @@ pub async fn provider_login(provider: String, custom: String) -> Result<String, 
     ))
 }
 
-/// Read usage explicitly on demand. No model request and no periodic process.
+/// List model IDs from the installed CLI without refreshing over the network.
+/// The bundled catalog is a suggestion list, not an account access check.
+#[tauri::command]
+pub async fn codex_models(custom: String) -> Result<Vec<String>, String> {
+    let cli = executable("codex", custom).await?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        probe(&cli).args(["debug", "models", "--bundled"]).output(),
+    )
+    .await
+    .map_err(|_| "Model list timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    let catalog: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "This CLI did not return a model list".to_string())?;
+    Ok(catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| m["slug"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Read usage on demand. No model request and no periodic process.
 #[tauri::command]
 pub async fn provider_limits(
     provider: String,

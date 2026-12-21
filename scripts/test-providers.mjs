@@ -127,3 +127,135 @@ test("cancelling the CLI stops its process and releases listeners", async () => 
   assert.deepEqual(calls, ["provider_run", "claude_cancel"]);
   assert.equal(events.size, 0);
 });
+
+function quotaFixture(invoke = async () => ({})) {
+  const changes = [];
+  const quota = load("providerQuota", {
+    "./state": { bus: { emit: (_, id) => changes.push(id) } },
+    "@tauri-apps/api/core": { invoke }
+  });
+  return { ...quota, changes };
+}
+
+test("quota shows the tightest valid allowance and expires at the earliest reset", () => {
+  const { summarizeLimits } = quotaFixture();
+  const limits = {
+    primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 12 },
+    secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: 24 }
+  };
+  const summary = summarizeLimits(limits, 1000);
+  assert.equal(summary.remaining, 0);
+  assert.equal(summary.reset, 12000);
+  assert.match(summary.detail, /5h · 88% remaining.*resets/);
+  assert.match(summary.detail, /7d · 0% remaining/);
+  assert.equal(summarizeLimits(limits, 24000).remaining, undefined);
+  assert.equal(summarizeLimits({ primary: { usedPercent: null } }).remaining, undefined);
+  assert.equal(summarizeLimits({ text: "Plan 95% used" }).remaining, 5);
+  assert.equal(summarizeLimits({ text: "Pro 98% left, Flash 64% left" }).remaining, undefined);
+});
+
+test("quota checks share work, support refresh and ignore late results from previous paths", async () => {
+  const pending = [];
+  const { readQuota, cachedQuota, changes, checkingQuota } = quotaFixture((cmd, args) => {
+    assert.equal(cmd, "provider_limits");
+    assert.deepEqual(Object.keys(args), ["provider", "custom"]);
+    return new Promise(resolve => pending.push(resolve));
+  });
+  const first = readQuota("codex", "old");
+  assert.equal(first, readQuota("codex", "old", true));
+  const next = readQuota("codex", "new");
+  assert.equal(checkingQuota("codex"), true);
+  pending[1]({ primary: { usedPercent: 42 } });
+  await next;
+  pending[0]({ primary: { usedPercent: 77 } });
+  await first;
+  assert.equal(checkingQuota("codex"), false);
+  assert.deepEqual(changes, ["codex"]);
+  assert.equal(cachedQuota("codex", "old"), undefined);
+  assert.equal((await readQuota("codex", "new")).remaining, 58);
+  const refresh = readQuota("codex", "new", true);
+  assert.equal(pending.length, 3);
+  pending[2]({});
+  assert.equal((await refresh).remaining, undefined);
+});
+
+test("CLI responses preserve explicit model IDs without guessing from aliases", async () => {
+  const { streamChat } = fixture({ codex: [
+    '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}',
+    '{"type":"turn.completed","model":"example-2"}'
+  ] });
+  let chunk;
+  await streamChat({ model: defaultModel("codex") }, value => { chunk = value; });
+  assert.equal(chunk.model, "example-2");
+  const gemini = models => protocol.cliResult("gemini", JSON.stringify({ response: "ok", stats: { models } }));
+  assert.equal(gemini({ example: {} }).model, "example");
+  assert.equal(gemini({ example: {}, other: {} }).model, undefined);
+});
+
+test("plan login still checks Claude while bypassing saved Headroom routing", async () => {
+  const settings = { "ai.planOnly": true, "claudeCode.headroom": true };
+  const { complete, calls } = fixture({}, settings);
+  await assert.rejects(complete({ model: "claude-code/opus" }), /Login unavailable/);
+  assert.deepEqual(calls, ["provider_login"]);
+  const proxyCalls = [];
+  const claude = load("claudeCode", {
+    "./state": { state: { settings } }, "./api": {}, "./ui": {}, "./providerRequests": {},
+    "@tauri-apps/api/event": {}, "@tauri-apps/api/core": { invoke: async cmd => proxyCalls.push(cmd) }
+  });
+  assert.deepEqual(await claude.claudeEnv(), {});
+  assert.deepEqual(proxyCalls, []);
+  settings["ai.planOnly"] = false;
+  assert.equal((await claude.claudeEnv()).ANTHROPIC_BASE_URL, "http://127.0.0.1:8787");
+  assert.deepEqual(proxyCalls, ["headroom_ensure"]);
+});
+
+test("pinning a version keeps provider and mode, including when using an inherited route", async () => {
+  const settings = { "ai.chatModel": "claude-code/opus", "ai.planModel": "", "ai.askModel": "codex-cli/default", "ai.models": [] };
+  const data = new Map();
+  let query = "claude-opus-exact";
+  const picker = load("modelPicker", {
+    "./state": { state: { settings }, store: { get: (k, v) => data.get(k) ?? v, set: (k, v) => data.set(k, v) },
+      updateSetting: async (key, value) => { settings[key] = value; } },
+    "./providers": providers, "./claudeCode": { CLAUDE_MODELS: [] }, "./ui": {}, "./ai": {},
+    "./palette": { pick: async search => search(query)[0] },
+    "@tauri-apps/api/core": { invoke: async cmd => { assert.equal(cmd, "codex_models"); return ["example-1"]; } }
+  });
+  await picker.chooseVersion("plan");
+  assert.equal(settings["ai.planModel"], "claude-code/claude-opus-exact");
+  assert.equal(settings["ai.chatModel"], "claude-code/opus");
+  query = "codex-cli/example-1";
+  await picker.chooseVersion("ask");
+  assert.equal(settings["ai.askModel"], "codex-cli/example-1");
+  query = "--invalid";
+  await picker.chooseVersion("ask");
+  assert.equal(settings["ai.askModel"], "codex-cli/example-1");
+  assert.equal(picker.chatModels().includes("claude-code/claude-opus-exact"), true);
+});
+
+test("a Claude reply retains the selected alias and the model returned by the assistant", async () => {
+  const events = new Map();
+  const claude = load("claudeCode", {
+    "./state": { state: { settings: {} } }, "./ui": {}, "./providerRequests": { checkLogin: async () => {} },
+    "./api": { fs: { configDir: async () => "mock", createDir: async () => {}, writeFile: async () => {} },
+      join: (...parts) => parts.join("/") },
+    "@tauri-apps/api/event": { listen: async (key, fn) => { events.set(key, fn); return () => events.delete(key); } },
+    "@tauri-apps/api/core": { invoke: async (cmd, opts) => {
+      if (cmd === "claude_exe") return "mock";
+      if (cmd === "claude_bridge") return [1, "mock"];
+      assert.equal(cmd, "claude_run");
+      assert.equal(opts.args[opts.args.indexOf("--model") + 1], "opus");
+      const id = opts.id;
+      for (const e of [
+        { type: "system", subtype: "init", session_id: "s", model: "opus" },
+        { type: "assistant", message: { id: "msg", model: "claude-opus-exact", content: [{ type: "text", text: "ok" }] } },
+        { type: "result", subtype: "success" }
+      ]) events.get("claude-line")({ payload: { id, line: JSON.stringify(e) } });
+      events.get("claude-exit")({ payload: { id, code: 0, stderr: "" } });
+    } }
+  });
+  const msgs = [];
+  await claude.runClaudeTurn({ root: "mock", mode: "agent", model: "claude-code/opus", text: "hello", msgs,
+    signal: new AbortController().signal, render() {}, onSession() {} });
+  assert.equal(msgs[0].replyModel, "claude-code/opus");
+  assert.equal(msgs[0].reportedModel, "claude-opus-exact");
+});

@@ -165,6 +165,7 @@ pub fn run() {
             agent_cli::agent_cli,
             agent_cli::provider_run,
             agent_cli::provider_login,
+            agent_cli::codex_models,
             agent_cli::provider_limits,
             ai::ollama_chat,
             claude::claude_exe,

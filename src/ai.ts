@@ -60,8 +60,8 @@ function ensureListener() {
 export async function streamChat(body: Record<string, unknown>, onData: (chunk: any) => void, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return;
   if (backend(String(body.model)) !== "gateway") {
-    const { delta, usage } = await providerRequest(body, signal);
-    if (!signal?.aborted) onData({ choices: [{ delta }], usage });
+    const { delta, usage, model } = await providerRequest(body, signal);
+    if (!signal?.aborted) onData({ choices: [{ delta }], usage, model });
     return;
   }
   requireGateway();

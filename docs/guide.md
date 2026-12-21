@@ -2,7 +2,7 @@
 
 [Back to Kodu](../README.md) · [Keyboard shortcuts](#keyboard-shortcuts) · [AI setup](#ai-setup) · [Build from source](development.md)
 
-This guide covers Kodu 0.5.0. If you're using 0.4.0, check **Settings → About** for updates. The separate Codex, Claude Code and Gemini actions now share one **AI → New CLI Tab…** menu.
+This guide covers Kodu 0.6.0. Choose **Help → Check for Updates…** to update an older installation.
 
 ## Edit and preview
 
@@ -32,6 +32,10 @@ If a turn is running, the request joins the queue. It leaves any unsent draft an
 - Type `@` in the composer to search for files and folders, drag them in from Explorer, or select code before opening chat. Paste screenshots when using a model with vision support.
 - Kodu reads project instructions from `AGENTS.md`, `CLAUDE.md`, `.cursorrules` and `.kodu/rules.md`. Check these files when opening an unfamiliar project.
 - Each chat keeps its own history, task queue and checkpoints. Edit, remove or reorder queued prompts. Editing pauses the queue until you finish.
+- Close a tab with **×** or a middle-click. Closing the last tab hides chat. Reopen conversations from **… → Chat History**. The same menu contains **Compact Chat** and **Send Chat to CLI**.
+- The model selector applies to the active mode. **Auto** uses the CLI default. Names such as **Opus (alias)** can resolve to different versions. A reply shows the model ID reported by the provider when available. Hover over its heading to compare that ID with your selection.
+- For CLI providers and Ollama, select **Choose model version…** to pick a recent version or enter an exact model ID. The Codex list includes suggestions from the installed CLI. Your account determines which IDs work. If a version is unavailable, you can retry once with the same provider’s default.
+- Click the usage indicator beside the model for details. Codex shows the lowest remaining percentage across its reported windows. Gemini displays the CLI report when available. Claude Code offers a shortcut to check `/usage`. Vercel shows the Gateway credit balance.
 - Hover over the context meter to see the estimated token count and compaction threshold. Kodu can summarize older turns as the conversation fills up.
 - Enable the optional codebase index and run **Index: Build / Update Codebase Index** for semantic search. Type `@codebase` in chat to attach matching passages.
 
@@ -73,7 +77,7 @@ Use **Ctrl+Shift+G** to open Source Control. Stage a file, inspect its diff and 
 
 1. Open **AI → Providers & Settings…** and follow the setup guide for your CLI. Sign in from **AI → New CLI Tab…**. Check which account and billing method the CLI uses.
 2. Use **Quick setup** for chat, inline edits, Git and summaries, then customize any feature's provider and model. Autocomplete and embeddings keep their own settings. Choose **First message** for titles to skip the extra request.
-3. Check **Settings → Usage & Cost** for available provider usage checks. CLI plans, extra usage and API fees are managed by each provider. **Require plan login** checks Codex and Claude sign-in, blocks Gemini and Vercel for Kodu requests, and permits Ollama. It cannot cap provider charges or control independent terminal tabs.
+3. Check **Settings → Usage & Cost** for available provider usage checks. CLI plans, extra usage and API fees are managed by each provider. **Require plan login** checks Codex and Claude sign-in, pauses Headroom compression, blocks Gemini and Vercel for Kodu requests, and permits Ollama. It cannot cap provider charges or control independent terminal tabs.
 
 Codex and Gemini chat return text one step at a time. Kodu supplies the conversation and allowed tools, then processes requested actions through its existing approval and review flow. Claude Code chat uses its native session. Kodu does not retry a failed request with another provider. Each feature can send its own context to the provider you assign, including chat history for summaries and code for indexing.
 

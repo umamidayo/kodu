@@ -1,8 +1,9 @@
 // Model browser: compare price, speed, context and capabilities, check access, pick per use, star favorites.
-import { state, updateSetting, Settings } from "./state";
+import { invoke } from "@tauri-apps/api/core";
+import { state, store, updateSetting, Settings } from "./state";
 import { h, icon, iconButton, clear, toast, fuzzyScore } from "./ui";
 import { isClaudeModel, claudeModelName, CLAUDE_MODELS } from "./claudeCode";
-import { backend, cliIds, defaultModel, modelLabel, features } from "./providers";
+import { backend, cliIds, defaultModel, modelLabel, providerName, features } from "./providers";
 import { pick } from "./palette";
 import { loadModels, allModelInfos, modelInfo, modelStats, modelAccess, checkAccess, ModelInfo, Access, formatCost } from "./ai";
 
@@ -46,16 +47,60 @@ export async function toggleFavorite(id: string) {
 }
 
 export function shortName(id: string) {
+  if (id === "codex-cli/default" || id === "gemini-cli/default" || id === "claude-code/default")
+    return providerName(backend(id)) + " · Auto";
+  if (CLAUDE_MODELS.some(model => model.id === id)) return claudeModelName(id) + " (alias)";
   if (isClaudeModel(id)) return claudeModelName(id);
   if (backend(id) !== "gateway") return modelLabel(id);
   return "Vercel · " + (modelInfo(id)?.name ?? id.split("/").pop() ?? id);
+}
+
+const recentVersions = () => store.get<string[]>("chat:versions", []);
+const validVersion = (value: string) => /^[a-z0-9][a-z0-9._:/+@\[\]-]{0,159}$/i.test(value);
+
+export function rememberVersion(id: string, version: string) {
+  if (!validVersion(version) || backend(id) === "gateway") return;
+  const full = id.slice(0, id.indexOf("/") + 1) + version;
+  const recent = recentVersions();
+  if (recent[0] !== full) store.set("chat:versions", [full, ...recent.filter(m => m !== full)].slice(0, 16));
+}
+
+/** Keep version selection on the same route. Never infer a CLI ID from a Gateway name. */
+export async function chooseVersion(target: ModelTarget) {
+  const current = modelFor(target);
+  const route = backend(current);
+  const prefix = current.slice(0, current.indexOf("/") + 1);
+  const known = new Map<string, string>();
+  for (const id of [current, ...chatModels()]) {
+    if (!id.startsWith(prefix)) continue;
+    const version = id.slice(prefix.length);
+    if (validVersion(version)) known.set(version, id === current ? "Selected" : "Saved");
+  }
+  if (route === "codex") {
+    const catalog = await invoke<string[]>("codex_models", { custom: state.settings["codex.path"] }).catch(() => []);
+    for (const id of catalog) if (validVersion(id) && !known.has(id)) known.set(id, "CLI catalog · access varies");
+    if (modelFor(target) !== current) return;
+  }
+  const choice = await pick(query => {
+    const raw = query.trim();
+    const typed = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+    const matches = [...known].filter(([id]) => id.toLowerCase().includes(typed.toLowerCase()))
+      .map(([id, description]) => ({ label: id, description, icon: "hubot" }));
+    if (validVersion(typed) && !known.has(typed))
+      matches.unshift({ label: typed, description: "Use this exact model ID", icon: "add" });
+    if (known.has(typed)) matches.sort((a, b) => Number(b.label === typed) - Number(a.label === typed));
+    return matches;
+  }, { placeholder: providerName(route) + " · Search or enter an exact model ID" });
+  if (!choice) return;
+  await setModelFor(target, prefix + choice.label);
+  rememberVersion(current, choice.label);
 }
 
 export function chatModels() {
   const saved = features.filter(([key]) => key !== "ai.indexModel" && key !== "ai.titleModel")
     .map(([key]) => state.settings[key]).filter(Boolean);
   return [...new Set([...cliIds.map(p => defaultModel(p)), ...CLAUDE_MODELS.map(m => m.id),
-    ...saved, defaultModel("ollama"), ...state.settings["ai.models"]])]
+    ...saved, ...recentVersions(), defaultModel("ollama"), ...state.settings["ai.models"]])]
     .filter(m => (state.settings["ai.gatewayEnabled"] || backend(m) !== "gateway") &&
       (!state.settings["ai.planOnly"] || backend(m) !== "gemini"));
 }

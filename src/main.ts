@@ -142,6 +142,7 @@ statusbar.append(sbBranch, sbSync, sbProblems, h("span", { class: "spacer" }), s
 let credits: { balance: number; used: number } | null = null;
 async function refreshCredits(notify = false) {
   credits = await getCredits();
+  bus.emit("ai-balance", credits?.balance);
   renderStatus();
   if (notify && credits) toast(`Vercel AI Gateway balance: $${credits.balance.toFixed(2)} (used $${credits.used.toFixed(2)} total). This session: ${formatCost(getSessionCost())}.`);
 }

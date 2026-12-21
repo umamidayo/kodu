@@ -34,12 +34,11 @@ Kodu checks for updates automatically. You can also check under **Settings → A
 | **Terminal** | Run PowerShell, Command Prompt, Git Bash or WSL alongside your coding agents. Each agent tab keeps its own session. |
 | **Git** | Inspect unstaged changes, resolve conflicts, generate a commit message and push from Source Control. |
 
-### New in 0.5.0
+### New in 0.6.0
 
-- **Fix with AI** sends an underlined error or warning and nearby code straight to Agent chat.
-- **Per-feature providers** let you use different models for chat, inline edits, commit messages and more. [See the provider options](docs/guide.md#ai-setup).
-- **Send Chat to CLI** lets you review a conversation before continuing it in a provider tab.
-- **Change markers** show additions, edits and deletions beside line numbers and in the minimap.
+- **Model versions** let you pin a model for each chat mode and see which version answered when the provider reports it.
+- **Provider usage** sits beside the model selector. Check available limits, reset times or your Gateway balance. [See the provider options](docs/guide.md#ai-setup).
+- **A simpler chat header** gives tabs more space. Find history, chat handoff and compaction under **…**.
 
 ## Shortcuts
 

@@ -2,6 +2,19 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.6.0] - 2026-12-21
+
+### Models and usage
+- Choose a model version from the chat selector for Agent, Plan or Ask. Enter an exact ID, reuse a recent version or browse suggestions from your installed Codex CLI. Availability depends on your account.
+- See which model answered when the provider reports an ID. Hover over the reply heading to compare it with your selection.
+- Click the usage indicator beside the model to see Codex limits and reset times, a Gemini CLI usage report when available, a Claude Code shortcut for /usage or your Vercel Gateway balance.
+
+### Chat controls and fixes
+- Find Chat History, Send Chat to CLI and Compact Chat under the new … menu. Chat titles have more room in narrow windows.
+- Close tabs with × or a middle-click. Closing the last tab hides chat. Saved conversations remain in history, and closed tabs stay closed across workspace reloads.
+- Require plan login now pauses Headroom automatically. Retry a failed Claude request without changing your login protection.
+- When a CLI model is unavailable, retry once with the same provider's default model without changing your saved selection.
+
 ## [0.5.0] - 2026-12-21
 
 ### Choose your AI provider

@@ -2,6 +2,48 @@ import { h, icon, iconButton } from "./ui";
 import { store } from "./state";
 import "./quietChat.css";
 
+/** Keep chat popups attached to the floating window as it moves and resizes. */
+export function chatPopover(trigger: HTMLButtonElement, panel: HTMLElement, onOpen?: () => void) {
+  const group = h("div", { class: "chat-popover" }, trigger, panel);
+  const close = () => {
+    panel.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("focusin", outside, true);
+  };
+  const outside = (e: Event) => { if (!group.contains(e.target as Node)) close(); };
+  close();
+  trigger.addEventListener("click", () => {
+    if (!panel.hidden) return close();
+    onOpen?.();
+    panel.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside, true);
+    panel.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
+  });
+  group.addEventListener("keydown", e => {
+    if (e.key !== "Escape" || panel.hidden) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+    trigger.focus();
+  });
+  return { group, close };
+}
+
+export function chatActions(history: () => void, transfer: () => void, compact: () => void) {
+  const trigger = h("button", { class: "icon-btn", title: "More chat actions", "aria-label": "More chat actions" }, icon("ellipsis"));
+  const item = (glyph: string, label: string, run: () => void) =>
+    h("button", { onclick: () => { close(); trigger.focus(); run(); } }, icon(glyph), label);
+  const panel = h("div", { class: "chat-actions chat-popup" },
+    item("history", "Chat History", history),
+    item("terminal", "Send Chat to CLI", transfer),
+    item("fold-down", "Compact Chat", compact));
+  const { group, close } = chatPopover(trigger, panel);
+  return group;
+}
+
 export function installChatWindow(host: HTMLElement) {
   const header = host.querySelector<HTMLElement>(".chat-header")!;
   const handle = h("span", { class: "chat-grip", title: "Drag chat" }, icon("gripper"));

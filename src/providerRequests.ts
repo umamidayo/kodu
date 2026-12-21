@@ -7,9 +7,6 @@ import { cliResult, promptFor, parseReply, type FunctionTool, type ProviderResul
 export async function checkLogin(provider: Provider) {
   if (!state.settings["ai.planOnly"]) return;
   if (provider === "gemini") throw new Error("Gemini cannot confirm the billing method. Review plan login protection in Settings → AI.");
-  if (provider === "claude" && state.settings["claudeCode.headroom"]) {
-    throw new Error("Turn off Headroom to require a direct Claude account login.");
-  }
   await invoke("provider_login", { provider, custom: state.settings[providers[provider].path] });
 }
 
@@ -75,10 +72,10 @@ export async function providerRequest(body: Record<string, unknown>, signal?: Ab
   let result: ProviderResult;
   if (p === "ollama") {
     const messages = tools.length ? [{ role: "user", content: promptFor(body.messages, tools, limit) }] : body.messages;
-    const res = await invoke<{ message: {content: string}; prompt_eval_count: number; eval_count: number }>("ollama_chat", { model, messages, limit });
-    result = { text: res.message.content, input: res.prompt_eval_count, output: res.eval_count };
+    const res = await invoke<{ model?: string; message: {content: string}; prompt_eval_count: number; eval_count: number }>("ollama_chat", { model, messages, limit });
+    result = { text: res.message.content, model: res.model, input: res.prompt_eval_count, output: res.eval_count };
   } else result = await run(p, model, promptFor(body.messages, tools, limit), signal);
   if (signal?.aborted) throw new Error("Cancelled");
   const usage = result.input == null ? undefined : { prompt_tokens: result.input, completion_tokens: result.output ?? 0 };
-  return { delta: parseReply(result.text, tools), usage };
+  return { delta: parseReply(result.text, tools), usage, model: result.model };
 }

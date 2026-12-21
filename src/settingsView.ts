@@ -12,6 +12,7 @@ import { findAgent, openAgentSession, providers } from "./agentTabs";
 import { appVersion, checkForUpdates, showPatchNotes, REPO_URL } from "./updates";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
+import { readQuota } from "./providerQuota";
 
 type Section = "usage" | "appearance" | "editor" | "terminal" | "ai" | "discord" | "about";
 
@@ -140,14 +141,7 @@ function quotaControl(provider: Provider) {
         output.textContent = login + ". Run /usage in the Claude Code tab for limits and reset times.";
         return;
       }
-      type Window = {usedPercent: number; windowDurationMins: number | null; resetsAt: number | null};
-      const limits = await invoke<{text?: string; primary?: Window; secondary?: Window}>("provider_limits", { provider, custom: state.settings[path] });
-      output.textContent = limits.text || [limits.primary, limits.secondary].flatMap(w => {
-        if (!w || !Number.isFinite(w.usedPercent)) return [];
-        const period = w.windowDurationMins ? `${w.windowDurationMins / 60}h · ` : "";
-        const reset = w.resetsAt ? " · resets " + new Date(w.resetsAt * 1000).toLocaleString() : "";
-        return [period + Math.max(0, 100 - w.usedPercent) + "% remaining" + reset];
-      }).join("\n") || "No quota reported.";
+      output.textContent = (await readQuota(provider, state.settings[path], true)).detail;
     } catch (error) { output.textContent = String(error); }
     finally { check.disabled = false; }
   } }, provider === "claude" ? "Check login" : "Check limits");
@@ -299,7 +293,7 @@ function renderAI() {
   };
   bodyEl!.append(
     h("div", { class: "settings-section-title" }, "AI providers"),
-    row("Require plan login", protect, "Checks Codex and Claude logins for Kodu requests. Allows local Ollama. Blocks Vercel and unverified Gemini billing. Provider overages and interactive tabs remain under your control."),
+    row("Require plan login", protect, "Checks Codex and Claude logins for Kodu requests. Pauses Headroom and blocks Vercel and Gemini. Allows local Ollama. Provider overages and interactive tabs remain under your control."),
     row("Vercel AI Gateway", h("div", { class: "row-inline" },
       gateway && h("button", { class: "btn small", onclick: () => runCommand("ai.key") }, "Set key…"), enable),
       gateway ? "Pay per use. Only features assigned to Vercel use it." : "Off. Saved Vercel routes are blocked until enabled."),
@@ -364,14 +358,19 @@ function renderAI() {
 /** Claude Code backend: CLI status plus the token optimizations (index over MCP, Headroom, Ponytail). */
 function renderClaudeCode() {
   const headroomState = h("span", { class: "muted small" }, "");
+  const paused = state.settings["ai.planOnly"];
   const refreshHeadroom = () => {
+    if (paused) { headroomState.textContent = "Unavailable with Require plan login"; return; }
     if (!state.settings["claudeCode.headroom"]) { headroomState.textContent = "off"; return; }
     void headroomStatus().then((ok) => { headroomState.textContent = ok ? "proxy running" : "starts with the next Claude Code turn"; });
   };
   refreshHeadroom();
-  const headroomBtn = h("button", { class: `switch ${state.settings["claudeCode.headroom"] ? "on" : ""}`, role: "switch", onclick: async () => {
+  const enabled = !paused && state.settings["claudeCode.headroom"];
+  const headroomBtn = h("button", { class: `switch ${enabled ? "on" : ""}`, role: "switch", disabled: paused,
+    "aria-label": "Headroom compression", "aria-checked": String(enabled), onclick: async () => {
     await updateSetting("claudeCode.headroom", !state.settings["claudeCode.headroom"]);
     headroomBtn.classList.toggle("on", state.settings["claudeCode.headroom"]);
+    headroomBtn.setAttribute("aria-checked", String(state.settings["claudeCode.headroom"]));
     refreshHeadroom();
   } }, h("span", { class: "knob" }));
   const ponyBtn = h("button", { class: `switch ${state.settings["claudeCode.ponytail"] ? "on" : ""}`, role: "switch", onclick: async () => {

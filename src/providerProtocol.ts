@@ -4,6 +4,7 @@ type Property = { type?: string; enum?: unknown[] };
 export type FunctionTool = { function: { name: string; parameters?: { required?: string[]; properties?: Record<string, Property> } } };
 export interface ProviderResult {
   text: string;
+  model?: string;
   input?: number;
   output?: number;
 }
@@ -56,16 +57,19 @@ export function cliResult(provider: string, line: string, prior?: ProviderResult
   let e;
   try { e = JSON.parse(line); } catch { return prior; }
   if (provider === "codex") {
-    if (e?.type === "item.completed" && e.item?.type === "agent_message") return { text: e.item.text };
+    if (e?.type === "item.completed" && e.item?.type === "agent_message") return { text: e.item.text, model: e.item.model ?? e.model };
     if (e?.type === "turn.failed") throw new Error(e.error?.message || "Codex turn failed.");
-    if (prior && e?.type === "turn.completed") return { ...prior, input: e.usage?.input_tokens, output: e.usage?.output_tokens };
+    if (prior && e?.type === "turn.completed") return { ...prior, model: e.model ?? prior.model, input: e.usage?.input_tokens, output: e.usage?.output_tokens };
   } else if (provider === "claude" && e?.type === "result") {
     if (e.is_error) throw new Error(e.result || "Claude Code failed.");
     return { text: e.result, input: e.usage?.input_tokens, output: e.usage?.output_tokens };
   } else if (provider === "gemini") {
     const result = e?.event === "result" ? e.result : e;
     if (result?.error) throw new Error(result.error.message || String(result.error));
-    if (typeof result?.response === "string") return { text: result.response };
+    if (typeof result?.response === "string") {
+      const ids = Object.keys(result.stats?.models ?? {});
+      return { text: result.response, model: result.model ?? e.model ?? (ids.length === 1 ? ids[0] : undefined) };
+    }
   }
   return prior;
 }

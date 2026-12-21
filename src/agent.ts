@@ -5,17 +5,18 @@ import { fs, search as searchFiles, runShell, shellExec, shellReset, jobStart, j
 import { loadMcpServers, loadHooks, loadSkills, loadSlashCommands, expandCommand, runHooks, Skill, SlashCommand, HookConfig, McpServerConfig } from "./agentConfig";
 import { h, icon, iconButton, clear, toast, copyError, escapeHtml, fuzzyScore, confirmBox } from "./ui";
 import { streamChat, ChatMessage, ToolCall, Usage, noteUsage, formatCost, modelInfo, loadModels, recordModelStats, setModelAccess, accessFromError, complete } from "./ai";
-import { modelFor, setModelFor, showModelPicker, shortName, chatModels } from "./modelPicker";
-import { backend } from "./providers";
+import { modelFor, setModelFor, showModelPicker, shortName, chatModels, chooseVersion, rememberVersion } from "./modelPicker";
+import { backend, providerName } from "./providers";
 import { openPreview, reloadPreview, previewInfo, formatPreviewLogs } from "./preview";
 import { invoke } from "@tauri-apps/api/core";
 import { activeFile, getFileContent, setFileContent, openFile, openDiff, closeDiff, handlePathMoved, editor, monaco, openCustomTab, setCustomTabTitle } from "./editor";
 import { activityUI, beginTiming, endTiming, type Tokens } from "./chatActivity";
-import { installChatWindow } from "./chatWindow";
+import { chatActions, installChatWindow } from "./chatWindow";
+import { chatQuota } from "./chatQuota";
 import { handoffText, cleanPrompt } from "./chatHandoff";
 import { openAgentSession, providers, type Provider } from "./agentTabs";
 import { open as openFiles } from "@tauri-apps/plugin-dialog";
-import { pickFile as pickWorkspaceFile } from "./palette";
+import { pickFile as pickWorkspaceFile, runCommand } from "./palette";
 import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, chipIcon, chipTitle, sameCtx, initMentions, initSlashCommands, SlashItem, notePlainPaste, htmlToText } from "./chatInput";
 import { reveal } from "./explorer";
 import { contextBudget, summarizableLimit, summarizeMessages, tokensSaved, contextUsage } from "./summarize";
@@ -46,6 +47,7 @@ function persistCheckpoints() {
 type UIMsg = ChatMessage & {
   inherited?: boolean;
   replyModel?: string;
+  reportedModel?: string;
   tokens?: Tokens;
   id?: string; // stable id, used to key checkpoints
   /** Internal "keep going" nudge; rendered as a small muted line, not a user bubble. */
@@ -153,6 +155,7 @@ let chatTabsEl: HTMLElement;
 /** Stable "Working…" pill — updated in place, never rebuilt (would eat clicks). */
 let thinkingEl: HTMLElement;
 let inputEl: HTMLTextAreaElement, sendBtn: HTMLButtonElement, modelSel: HTMLSelectElement, costEl: HTMLElement;
+let quota: ReturnType<typeof chatQuota>;
 let modeWrapEl: HTMLElement;
 let activity: ReturnType<typeof activityUI>;
 let ctxMeterEl: HTMLElement;
@@ -1143,10 +1146,13 @@ async function runAgent(modelOverride?: string) {
     runCtx = prevCtx;
     endTiming(c);
     runs.delete(c.id);
+    const reply = c.messages.findLast(m => m.role === "assistant");
+    if (reply?.replyModel === model && reply.reportedModel && !reply.error) rememberVersion(model, reply.reportedModel);
     await hashTouchedFiles(c);
     saveChats();
     render();
     if (backend(model) === "gateway") bus.emit("ai-cost");
+    else if (backend(model) === backend(currentChatModel())) quota.sync();
   }
   if (!signal.aborted) void maybeGenerateTitle(c);
   // The queue waits for the turn to end, then runs the next message (paused while one is being edited).
@@ -1175,7 +1181,7 @@ async function runClaudeChat(c: Chat, model: string, signal: AbortSignal) {
     });
     recordModelStats(model, {});
   } catch (err) {
-    c.messages.push({ role: "assistant", content: "", error: String((err as Error).message ?? err) });
+    c.messages.push({ role: "assistant", replyModel: model, content: "", error: String((err as Error).message ?? err) });
   }
   const answered = new Set(c.messages.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
   for (const m of c.messages.slice(start)) for (const tc of m.tool_calls ?? []) {
@@ -1310,6 +1316,7 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
       const compacted = await compactMessages(msgs, sys, model, summary, msgs === c.messages ? saveChats : undefined);
       const apiMsgs = apiMessages(compacted, sys, !!modelInfo(model)?.tags.includes("vision"));
       await streamChat({ model, messages: apiMsgs, tools, ...cachingOptions() }, (chunk) => {
+        if (typeof chunk.model === "string" && chunk.model) assistant.reportedModel = chunk.model;
         if (chunk.usage) usage = chunk.usage;
         const d = chunk.choices?.[0]?.delta;
         if (!d) return;
@@ -1644,7 +1651,7 @@ function render() {
     else turns.push([m]);
   }
   for (const turn of turns) {
-    const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.cost, m === last, !!running(),
+    const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.reportedModel, m.cost, m === last, !!running(),
       JSON.stringify(m.tool_calls?.map((t) => [t.function.arguments.length, results.get(t.id)?.content?.length, expanded.has(t.id), pendingApproval()?.id === t.id, changes.has(toolPathKey(t)), latestCallId(t.function.name) === t.id, m.subs?.[t.id]?.length])), subsSig(m), m.id ? `${cps[m.id]?.length ?? 0}:${cpsGen}` : 0].join("|")).join("||")
       + "#" + expanded.size;
     const cached = msgCache.get(turn[0]);
@@ -1692,13 +1699,17 @@ function render() {
 
 /** Chat ids whose tab was closed by the user (the chat itself stays in history). */
 const closedKey = () => `chat:closed:${state.root ? k(state.root) : "_"}`;
-function closedTabIds(): Set<string> {
-  return new Set(store.get<string[]>(closedKey(), []));
+const orderKey = () => `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
+// Closing a tab must work even if local storage is full or unavailable.
+let closedTabs = new Set<string>();
+let tabOrder: string[] = [];
+function saveTabOrder(order: string[]) {
+  tabOrder = order;
+  store.set(orderKey(), order);
 }
 function setTabClosed(id: string, closed: boolean) {
-  const s = closedTabIds();
-  if (closed) s.add(id); else s.delete(id);
-  store.set(closedKey(), [...s]);
+  if (closed) closedTabs.add(id); else closedTabs.delete(id);
+  store.set(closedKey(), [...closedTabs]);
 }
 
 /** Tab strip: one tab per open chat (plus the active one), close buttons, + at the end. */
@@ -1706,18 +1717,15 @@ function renderChatTabs() {
   if (!chatTabsEl) return;
   // Freshly created chats are empty and not yet persisted; keep them as tabs for
   // the session (an untitled tab must not vanish when you peek at another tab).
-  const closed = closedTabIds();
-  const all = chats.filter((c) => !closed.has(c.id) && (c.messages.length || c.queue?.length || emptyTabs.has(c.id)));
+  const all = chats.filter((c) => !closedTabs.has(c.id) && (c.messages.length || c.queue?.length || emptyTabs.has(c.id)));
   const activeIn = all.some((c) => c.id === chat.id);
   const list = activeIn ? all : [chat, ...all];
   // Stable tab order: new tabs open to the RIGHT of the current tab (like editors),
   // independent of the recency order the history list uses. Persisted per workspace.
-  const orderKey = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
-  let order = store.get<string[]>(orderKey, []);
   const inList = new Set(list.map((c) => c.id));
-  order = order.filter((id) => inList.has(id));
+  const order = tabOrder.filter((id) => inList.has(id));
   for (const c of list) if (!order.includes(c.id)) order.push(c.id);
-  store.set(orderKey, order);
+  if (order.length !== tabOrder.length || order.some((id, i) => id !== tabOrder[i])) saveTabOrder(order);
   const byId = new Map(list.map((c) => [c.id, c]));
   const tabs = order.map((id) => byId.get(id)!).filter(Boolean);
   const label = (c: Chat) => c.title || (c.messages.length ? "Untitled" : "New Chat");
@@ -1738,7 +1746,8 @@ function renderChatTabs() {
     const busy = runs.has(c.id); // any running tab shows ●, not just the visible one
     const tab = h("div", { class: `chat-tab ${active ? "active" : ""}`, title: label(c) },
       h("span", { class: "chat-tab-label", onclick: () => switchChat(c) }, label(c) + (busy ? " ●" : "")),
-      h("span", { class: "chat-tab-close", title: "Close tab (chat is kept in history)", onclick: (e: MouseEvent) => { e.stopPropagation(); closeChatTab(c); } }, "×"));
+      h("button", { class: "chat-tab-close", "aria-label": "Close chat tab · " + label(c), title: "Close tab (chat is kept in history)",
+        onclick: (e: MouseEvent) => { e.stopPropagation(); closeChatTab(c); } }, icon("close")));
     tab.dataset.id = c.id;
     const grip = tab.querySelector<HTMLElement>(".chat-tab-label")!;
     grip.onpointerdown = e => {
@@ -1769,16 +1778,20 @@ function renderChatTabs() {
         if (!dragging) return;
         tab.classList.remove("moving");
         const ids = Array.from(chatTabsEl.children, el => (el as HTMLElement).dataset.id!);
-        store.set(orderKey, ids);
+        saveTabOrder(ids);
         const suppress = (click: MouseEvent) => click.stopImmediatePropagation();
         grip.addEventListener("click", suppress, true);
         setTimeout(() => grip.removeEventListener("click", suppress, true), 0);
       };
       grip.onpointerup = grip.onpointercancel = finish;
     };
-    // Middle-click closes the tab (prevent autoscroll, which would otherwise fire).
-    tab.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
-    tab.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); closeChatTab(c); } });
+    // Match editor tabs. WebView may take the middle button for autoscroll before auxclick.
+    tab.addEventListener("mousedown", e => {
+      if (e.button !== 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeChatTab(c);
+    });
     chatTabsEl.append(tab);
     if (active && reveal) requestAnimationFrame(() => tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
   }
@@ -1809,22 +1822,23 @@ function switchChat(c: Chat) {
 
 /** Closes a tab. The chat stays in history unless it's empty. */
 function closeChatTab(c: Chat) {
+  const index = tabOrder.indexOf(c.id);
+  if (index < 0) return;
   const isEmpty = !c.messages.length && !c.queue?.length;
   if (isEmpty) {
     chats = chats.filter((x) => x.id !== c.id);
     emptyTabs.delete(c.id);
-    const orderKey = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
-    store.set(orderKey, store.get<string[]>(orderKey, []).filter((id) => id !== c.id));
-    store.set(chatsKey(), chats);
   } else {
     setTabClosed(c.id, true);
   }
-  const closed = closedTabIds();
   if (c.id === chat.id) {
-    const rest = chats.filter((x) => x.id !== c.id && !closed.has(x.id) && (x.messages.length || emptyTabs.has(x.id)));
-    const next = rest[0];
+    const nextId = tabOrder[index + 1] ?? tabOrder[index - 1];
+    const next = chats.find(x => x.id === nextId);
     if (next) switchChat(next);
-    else newChat(); // keeps lastChatKey="" and renders an empty chat
+    else {
+      newChat();
+      bus.emit("toggle-chat", false);
+    }
   }
   renderChatTabs();
 }
@@ -1965,9 +1979,14 @@ function workWave() {
 
 function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg, subs: Record<string, UIMsg[]>) {
   const replyModel = msgs.find(m => m.replyModel)?.replyModel;
+  const reported = [...new Set(msgs.flatMap(m => m.reportedModel ? [m.reportedModel] : []))].join(", ");
+  const name = !replyModel ? "Assistant" : reported
+    ? providerName(backend(replyModel)) + " · " + reported : shortName(replyModel);
+  const title = replyModel ? "Selected " + replyModel + "\n" +
+    (reported ? "Provider reported " + reported : "No model ID reported. Showing your selection.") : "";
   // Avatar + label + inner column keep turns visually distinct from user turns.
   const main = h("div", { class: "msg-main" },
-    h("div", { class: "msg-who ai" }, replyModel ? shortName(replyModel) : "Assistant"));
+    h("div", { class: "msg-who ai", title }, name));
   const el = h("div", { class: "msg assistant" },
     h("div", { class: "msg-avatar ai" }, icon("sparkle")),
     main);
@@ -2004,14 +2023,32 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
     }
     if (m.error) {
       flush();
+      const headroom = m.error === "Turn off Headroom to require a direct Claude account login.";
+      const failedModel = m.replyModel ?? replyModel;
+      const failedProvider = backend(failedModel ?? "");
+      const directModel = failedModel || currentChatModel();
+      const retryDirect = headroom && m === last && state.settings["ai.planOnly"] && isClaudeModel(directModel);
+      const auto = failedProvider === "codex" || failedProvider === "claude" || failedProvider === "gemini"
+        ? providers[failedProvider].prefix + "default" : "";
+      const modelUnavailable = /model.{0,80}(not found|not available|unavailable|not supported|does not exist|do not have access)|(?:unknown|invalid|unsupported) model/i.test(m.error);
       main.append(h("div", { class: "msg-error" }, icon("error"), h("span", null, m.error),
-        h("button", { class: "btn small", onclick: () => retry(m) }, "Retry"),
+        h("button", { class: "btn small", onclick: () => {
+          if (retryDirect && !state.settings["ai.planOnly"] && state.settings["claudeCode.headroom"]) return runCommand("ai.providers");
+          retry(m, retryDirect ? directModel : undefined);
+        } }, retryDirect ? "Retry without Headroom" : "Retry"),
+        modelUnavailable && m === last && auto && auto !== failedModel
+          ? h("button", { class: "btn small", title: "Retry once with this provider’s default model. Keep your saved choice.",
+            onclick: () => retry(m, auto) }, "Retry with " + shortName(auto)) : null,
+        /headroom|executable|settings|sign.in|login|not installed/i.test(m.error)
+          ? h("button", { class: "btn small", onclick: () => runCommand("ai.providers") }, "AI settings") : null,
+        /model|usage|limit|tier|credits|billing|gateway is off/i.test(m.error)
+          ? h("button", { class: "btn small", onclick: () => selectModel() }, "Switch model") : null,
         h("button", { class: "btn small", title: "Copy error to clipboard", onclick: async (e: MouseEvent) => {
           const btn = e.currentTarget as HTMLButtonElement;
-          btn.textContent = (await copyError(`${m.error}\nModel: ${modelFor(mode)}`)) ? "Copied" : "Copy failed";
+          const info = [m.error, failedModel && "Model: " + failedModel, reported && "Reported: " + reported].filter(Boolean);
+          btn.textContent = (await copyError(info.join("\n"))) ? "Copied" : "Copy failed";
           setTimeout(() => (btn.textContent = "Copy"), 1500);
-        } }, "Copy"),
-        /free tier|credits/i.test(m.error) ? h("button", { class: "btn small", onclick: () => selectModel() }, "Switch model") : null));
+        } }, "Copy")));
     }
   }
   flush();
@@ -2823,10 +2860,11 @@ function editUserMessage(m: UIMsg) {
   inputEl.focus();
 }
 
-function retry(m: UIMsg) {
-  if (running()) return;
-  chat.messages.splice(chat.messages.indexOf(m), 1);
-  void runAgent();
+function retry(m: UIMsg, model?: string) {
+  const index = chat.messages.indexOf(m);
+  if (running() || index < 0) return;
+  chat.messages.splice(index, 1);
+  void runAgent(model);
 }
 
 let namesRequested = false;
@@ -2835,8 +2873,11 @@ function renderModelOptions() {
   updateCtxMeter();
   clear(modelSel);
   const current = modelFor(mode);
-  const models = [...new Set([current, ...chatModels()])];
-  for (const m of models) modelSel.append(h("option", { value: m, selected: m === current }, shortName(m)));
+  quota.sync();
+  modelSel.append(h("option", { value: current, selected: true }, shortName(current)));
+  if (backend(current) !== "gateway")
+    modelSel.append(h("option", { value: "__version" }, "Choose model version…"));
+  for (const m of chatModels()) if (m !== current) modelSel.append(h("option", { value: m }, shortName(m)));
   modelSel.append(h("option", { value: "__more" }, "Choose provider or model…"));
   const info = modelInfo(current);
   if (!info && !namesRequested && backend(current) === "gateway" && state.settings["ai.gatewayEnabled"]) {
@@ -2896,13 +2937,8 @@ export function newChat() {
   // Editor convention: the new tab opens to the RIGHT of the previously active
   // one. Done here (at creation) rather than guessing during render.
   emptyTabs.add(chat.id);
-  const orderKey = `chat:tabOrder:${state.root ? k(state.root) : "_"}`;
-  const order = store.get<string[]>(orderKey, []);
-  if (!order.includes(chat.id)) {
-    const at = order.indexOf(prev.id);
-    order.splice(at >= 0 ? at + 1 : order.length, 0, chat.id);
-    store.set(orderKey, order);
-  }
+  const at = tabOrder.indexOf(prev.id);
+  saveTabOrder(tabOrder.toSpliced(at >= 0 ? at + 1 : tabOrder.length, 0, chat.id));
   chips = [];
   includeCurrent = true;
   if (state.root) store.set(lastChatKey(), "");
@@ -2947,6 +2983,8 @@ function showHistory() {
         if (runs.size) return toast("Wait for running chats to finish first.");
         for (const c of chats) void deleteCheckpoints(c.id);
         chats = [];
+        closedTabs.clear();
+        store.set(closedKey(), []);
         emptyTabs.clear();
         store.set(chatsKey(), []);
         newChat();
@@ -2982,8 +3020,12 @@ export function onRootChanged() {
   closeHistory();
   if (running()) stop();
   chats = store.get<Chat[]>(chatsKey(), []);
+  closedTabs = new Set(store.get<string[]>(closedKey(), []));
+  tabOrder = store.get<string[]>(orderKey(), []);
+  delete chatTabsEl.dataset.sig;
   const lastId = state.root ? store.get<string>(lastChatKey(), "") : "";
-  chat = (lastId && chats.find((c) => c.id === lastId)) || chats[0] || newChatObj();
+  const open = chats.filter(c => !closedTabs.has(c.id));
+  chat = open.find(c => c.id === lastId) ?? open[0] ?? newChatObj();
   if (chat.id && !chats.includes(chat)) chats = [chat, ...chats];
   cpsLoadedFor = "";
   cps = {};
@@ -3025,7 +3067,7 @@ export function initAgent(host: HTMLElement) {
   chipsEl = h("div", { class: "chips" });
   inputEl = h("textarea", { class: "chat-input", placeholder: "Ask, or describe a change… (@ files/folders, @/ to browse, drop/paste files; sends while the agent works are queued)", rows: 2, spellcheck: true });
   sendBtn = h("button", { class: "send-btn", onclick: () => (running() ? stop() : send()) });
-  modelSel = h("select", { class: "select", title: "Model" });
+  modelSel = h("select", { class: "select", title: "Model", "aria-label": "Chat model" });
   modeWrapEl = h("div", { class: "chat-modes", role: "group", "aria-label": "Chat mode" },
     ...(["agent", "plan", "ask"] as Mode[]).map(m => h("button", {
       "data-mode": m, title: ({ agent: "Edit and run commands", plan: "Research and plan", ask: "Read-only questions" })[m] + " (Shift+Tab)",
@@ -3051,6 +3093,7 @@ export function initAgent(host: HTMLElement) {
 
   modelSel.addEventListener("change", async () => {
     if (modelSel.value === "__more") { renderModelOptions(); await selectModel(); }
+    else if (modelSel.value === "__version") { renderModelOptions(); await chooseVersion(mode); }
     else await setModelFor(mode, modelSel.value);
     renderModelOptions();
   });
@@ -3068,6 +3111,7 @@ export function initAgent(host: HTMLElement) {
   });
 
   activity = activityUI(ctxMeterEl, costEl, () => chat, () => !!running());
+  quota = chatQuota(host, currentChatModel, () => void openAgentSession("claude"));
   host.append(
     h("div", { class: "chat-header" },
       chatTabsEl = h("div", { class: "chat-tabs", onwheel: (e: WheelEvent) => {
@@ -3077,11 +3121,8 @@ export function initAgent(host: HTMLElement) {
         const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
         chatTabsEl.scrollLeft += delta * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? chatTabsEl.clientWidth : 1);
        } }),
-      h("button", { class: "icon-btn chat-to-cli", title: "Send Chat to CLI", "aria-label": "Send Chat to CLI", onclick: sendChatToCLI },
-        icon("terminal"), h("span", null, "Send Chat to CLI")),
       iconButton("add", "New Chat (Ctrl+Shift+L)", () => newChat()),
-      iconButton("fold-down", "Compact chat: summarize older turns to save tokens", () => void compactNow()),
-      iconButton("history", "Chat History", () => showHistory()),
+      chatActions(showHistory, sendChatToCLI, compactNow),
       iconButton("close", "Close (Ctrl+L)", () => bus.emit("toggle-chat", false))),
     messagesEl,
     changesEl,
@@ -3090,7 +3131,7 @@ export function initAgent(host: HTMLElement) {
     compactEl = h("div", { class: "compact-hint hidden" }),
     activity.preview, activity.stats,
     composerEl = h("div", { class: "composer" }, h("div", { class: "chat-options" }, modeWrapEl, activity.toggle), chipsEl, inputEl,
-      h("div", { class: "composer-bar" }, iconButton("attach", "Attach files from your computer", attachFile), modelSel, h("span", { class: "spacer" }), sendBtn)),
+      h("div", { class: "composer-bar" }, iconButton("attach", "Attach files from your computer", attachFile), modelSel, quota.group, h("span", { class: "spacer" }), sendBtn)),
   );
   installChatWindow(host);
   initMentions(inputEl, composerEl, (a) => addAttachments([a]));

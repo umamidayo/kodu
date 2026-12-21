@@ -84,7 +84,7 @@ export type Report = (msg: string, done?: boolean) => void;
 /** Env vars for Claude Code: routes through Headroom when it's enabled and reachable, sets Ponytail's level. */
 export async function claudeEnv(report: Report = () => {}): Promise<Record<string, string>> {
   const env: Record<string, string> = {};
-  if (state.settings["claudeCode.headroom"]) {
+  if (state.settings["claudeCode.headroom"] && !state.settings["ai.planOnly"]) {
     const port = state.settings["claudeCode.headroomPort"] || 8787;
     const t0 = performance.now();
     const elapsed = () => ((performance.now() - t0) / 1000).toFixed(0);
@@ -211,7 +211,7 @@ function ensureHookListener() {
 
 // ---------------- Runs ----------------
 
-export type ClaudeMsg = ChatMessage & { replyModel?: string; tokens?: import("./chatActivity").Tokens; reasoning?: string; cost?: number; error?: string };
+export type ClaudeMsg = ChatMessage & { replyModel?: string; reportedModel?: string; tokens?: import("./chatActivity").Tokens; reasoning?: string; cost?: number; error?: string };
 
 export interface ClaudeTurn {
   root: string;
@@ -284,8 +284,9 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
   let gotResult = false;
   let stopped = false;
 
+  let sessionModel: string | undefined;
   const newAssistant = () => {
-    assistant = { replyModel: t.model, role: "assistant", content: "", tool_calls: [] };
+    assistant = { replyModel: t.model, reportedModel: sessionModel, role: "assistant", content: "", tool_calls: [] };
     t.msgs.push(assistant);
     blockCall.clear();
     return assistant;
@@ -338,6 +339,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
     switch (e.type) {
       case "system":
         if (e.subtype === "init" && e.session_id) {
+          if (typeof e.model === "string") sessionModel = e.model;
           session = e.session_id;
           hookHandlers.set(session, hook);
           t.onSession(session);
@@ -346,7 +348,8 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
       case "stream_event": {
         const ev = e.event ?? {};
         if (ev.type === "message_start") {
-          newAssistant();
+          const a = newAssistant();
+          if (typeof ev.message?.model === "string") a.reportedModel = ev.message.model;
           curMsgId = ev.message?.id ?? "";
           partial.add(curMsgId);
         } else if (ev.type === "content_block_start" && assistant && ev.content_block?.type === "tool_use") {
@@ -362,6 +365,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
         const m = e.message ?? {};
         const same = !!assistant && !!m.id && m.id === curMsgId;
         const a = same ? assistant! : newAssistant();
+        if (typeof m.model === "string") a.reportedModel = m.model;
         curMsgId = m.id ?? "";
         const full = !partial.has(curMsgId); // no deltas: take text from the complete blocks
         for (const b of m.content ?? []) {
