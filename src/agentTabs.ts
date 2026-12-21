@@ -3,7 +3,8 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { invoke } from "@tauri-apps/api/core";
 import { state, bus } from "./state";
-import { h, toast } from "./ui";
+import { h, toast, iconButton } from "./ui";
+import { cleanPrompt } from "./chatHandoff";
 import { relative } from "./api";
 import { terminalTheme } from "./themes";
 import { linkProvider } from "./termLinks";
@@ -16,7 +17,7 @@ export const providers = {
   claude: { name: "Claude Code", setup: "https://code.claude.com/docs/en/setup" },
   gemini: { name: "Gemini", setup: "https://antigravity.google/docs/getting-started/?tab=cli" },
 };
-type Provider = keyof typeof providers;
+export type Provider = keyof typeof providers;
 export function findAgent(provider: Exclude<Provider, "claude">) {
   return invoke<{ path: string; args: string[] } | null>("agent_cli", {
     provider, custom: state.settings[`${provider}.path`] ?? "",
@@ -104,7 +105,25 @@ async function spawn(s: Session, spec: Spec, report: Report, started: number) {
   });
 }
 
-export async function openAgentSession(provider: Provider, extra: string[] = []) {
+// Never type into an authentication, trust or permissions prompt on a timer.
+// Keep the text in this tab until the user sees a ready CLI prompt.
+function pendingChat(s: Session, draft: string) {
+  const discard = () => { bar.remove(); s.term.focus(); };
+  const paste = () => {
+    if (s.exited || s.starting) return toast("Wait for the CLI to start and finish signing in first.");
+    const text = cleanPrompt(draft);
+    // A plain terminal treats every newline as Enter.
+    s.term.paste(s.term.modes.bracketedPasteMode ? text : text.replace(/\n/g, "\\n"));
+    discard();
+  };
+  const bar = h("div", { class: "pending-chat" },
+    h("span", null, "When the CLI prompt is ready, paste your chat. Press Enter to submit."),
+    h("button", { class: "btn primary small", onclick: paste }, "Paste into prompt"),
+    iconButton("close", "Discard pending chat", discard));
+  return bar;
+}
+
+export async function openAgentSession(provider: Provider, extra: string[] = [], draft?: string) {
   const name = providers[provider].name;
   const root = state.root;
   if (!root) return toast(`Open a workspace folder before starting ${name}.`, "error");
@@ -120,7 +139,8 @@ export async function openAgentSession(provider: Provider, extra: string[] = [])
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
-  const el = h("div", { class: "agent-term" });
+  const terminalHost = h("div", { class: "agent-terminal-body" });
+  const el = h("div", { class: "agent-term" }, terminalHost);
   const observer = new ResizeObserver(() => {
     if (!el.offsetParent) return;
     try {
@@ -129,6 +149,7 @@ export async function openAgentSession(provider: Provider, extra: string[] = [])
     } catch { /* not laid out yet */ }
   });
   const s: Session = { provider, root, observer, starting: false, tabId, pty: -1, term, fit, el, exited: true, note: "starting…", detach: () => {} };
+  if (draft) el.prepend(pendingChat(s, draft));
   sessions.push(s);
 
   const write = (data: string) => { if (!s.exited) void invoke("pty_write", { id: s.pty, data }); };
@@ -163,9 +184,9 @@ export async function openAgentSession(provider: Provider, extra: string[] = [])
   // The tab opens before anything slow happens, so the startup steps are visible from the first click.
   await openCustomTab({ id: tabId, title: name, tooltip: `${name} · starting…`, icon: "sparkle", el, onClose: () => close(s) });
   if (!sessions.includes(s)) return;
-  term.open(el);
+  term.open(terminalHost);
   term.registerLinkProvider(linkProvider(term, root));
-  observer.observe(el);
+  observer.observe(terminalHost);
   requestAnimationFrame(() => { if (el.offsetParent) term.focus(); });
   await launch(s, extra);
   return s;

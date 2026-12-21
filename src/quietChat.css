@@ -1,6 +1,9 @@
 .chat.quiet-chat { position: fixed; z-index: 35; border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 18px 55px #0004, 0 3px 12px #0002; background: color-mix(in srgb,var(--bg-side) 58%,var(--bg-popup)); backdrop-filter: blur(24px); container-type: inline-size; }
 .quiet-chat .chat-header { height: 45px; padding: 0 9px; gap: 3px; }
 .quiet-chat .chat-header .icon-btn { width: 27px; height: 28px; border-radius: 7px; }
+.quiet-chat .chat-header .chat-to-cli { width: auto; padding: 0 6px; gap: 5px; font-size: 12px; white-space: nowrap; }
+@container (max-width: 439px) { .chat-to-cli span { display: none; } }
+.history-open .chat-to-cli { display: none; }
 .chat-grip { display: flex; color: var(--muted); cursor: grab; touch-action: none; padding: 5px 2px; }
 .chat-grip:active { cursor: grabbing; }
 .chat-resize { position: absolute; right: 3px; bottom: 3px; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 51%,var(--muted) 52% 57%,transparent 58% 68%,var(--muted) 69% 74%,transparent 75%); }

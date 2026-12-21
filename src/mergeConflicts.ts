@@ -116,7 +116,7 @@ function offsetAt(model: monaco.editor.ITextModel, line: number): number {
   return model.getOffsetAt({ lineNumber: line, column: 1 });
 }
 
-/** Side-by-side diff of the two sides of one conflict. */
+/** Compare the two sides of one conflict in the shared diff editor. */
 async function compare(_model: monaco.editor.ITextModel, c: Conflict) {
   const af = activeFile();
   const path = af?.path ?? "";

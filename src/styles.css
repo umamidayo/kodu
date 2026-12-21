@@ -894,5 +894,13 @@ a.link:hover { text-decoration: underline; }
 .provider-controls { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .settings-body summary { cursor: pointer; }
 
-.agent-term { position: absolute; inset: 6px 4px 4px 12px; }
+.agent-term { position: absolute; inset: 6px 4px 4px 12px; display: flex; flex-direction: column; }
+.agent-terminal-body { flex: 1; min-height: 0; overflow: hidden; }
+.pending-chat { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin: 0 6px 6px 0; background: var(--bg-side); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
+.pending-chat span { flex: 1; }
+.dialog.chat-transfer { width: min(660px, 92vw); max-height: 90vh; overflow: auto; gap: 12px; }
+.chat-transfer strong { font-size: 16px; color: var(--fg-strong); }
+.chat-transfer textarea { height: min(42vh, 400px); min-height: 100px; padding: 12px; resize: vertical; line-height: 1.5; }
+.chat-transfer .dialog-actions { flex-wrap: wrap; }
+.chat-transfer .dialog-actions button:first-child { margin-right: auto; }
 .agent-term .xterm { height: 100%; }

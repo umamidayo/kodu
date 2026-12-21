@@ -1,5 +1,5 @@
 import "./styles.css";
-import { openAgentSession, addSelectionToClaude, inAgentTerm } from "./agentTabs";
+import { openAgentSession, addSelectionToClaude, inAgentTerm, providers, type Provider } from "./agentTabs";
 import "@xterm/xterm/css/xterm.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -13,7 +13,7 @@ import { initExplorer, setRoot as setExplorerRoot, reveal } from "./explorer";
 import { initSearch, focusSearch } from "./search";
 import { initGit, refreshGit, gitState, commit, sync, checkoutBranch, generateMessage, focusCommitInput } from "./git";
 import { initTerminal, onPanelShown, newTerminal, killAllTerminals, shellProfiles } from "./terminal";
-import { initAgent, focusChat, newChat, onRootChanged, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll } from "./agent";
+import { initAgent, focusChat, newChat, onRootChanged, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI } from "./agent";
 import { initPreview, openPreview, reloadPreview, closePreview } from "./preview";
 import { openMarkdownPreview, isMarkdown } from "./mdPreview";
 import { shortName } from "./modelPicker";
@@ -338,6 +338,14 @@ C("editor.autoSave", "Preferences: Toggle Auto Save", () => updateSetting("autoS
 C("prefs.settings", "Preferences: Open Settings (Ctrl+,)", openSettings, "Ctrl+,");
 C("prefs.settingsJson", "Preferences: Open settings.json (Advanced)", () => ed.openFile(state.settingsPath));
 C("ai.inlineEdit", "AI: Inline Edit / Generate", () => inlineEdit(), "Ctrl+K");
+C("ai.newCLI", "AI: New CLI Tab…", async () => {
+  const items = (Object.keys(providers) as Provider[]).map(id => ({
+    id, label: providers[id].name, icon: "terminal", description: id === "gemini" ? "Antigravity or Gemini CLI" : undefined,
+  }));
+  const chosen = await pick(items, { placeholder: "Choose a CLI for the new tab" });
+  if (chosen) await openAgentSession(chosen.id);
+});
+C("ai.sendChatToCLI", "AI: Send Chat to CLI…", sendChatToCLI);
 C("codex.new", "AI: New Codex Tab", () => openAgentSession("codex"));
 C("claude.new", "AI: New Claude Code Tab", () => openAgentSession("claude"), "Ctrl+Alt+C");
 C("gemini.new", "AI: New Gemini Tab", () => openAgentSession("gemini"));
@@ -488,7 +496,7 @@ initMenubar(menubarHost, [
   { label: "View", items: () => [{ label: "Command Palette…", keybinding: "Ctrl+Shift+P", run: () => void showCommandPalette() }, "-", "view.explorer", "view.search", "view.git", "view.chat", "view.terminal", "-", "preview.open", "preview.url", "-", "view.sidebar", "view.wordWrap", "view.minimap", "-", "view.theme", "view.toggleLight", "view.transparency", "-", "view.zoomIn", "view.zoomOut", "view.zoomReset"] },
   { label: "Go", items: () => ["nav.back", "nav.forward", "-", "file.quickOpen", "editor.gotoLine", "editor.symbol", "-", "editor.definition", "editor.references", "editor.rename", "-", "view.nextTab", "view.prevTab", "explorer.revealActive"] },
   { label: "Terminal", items: () => ["view.terminal", "terminal.new", "-", ...shellProfiles().map((p) => `terminal.new.${p.id}`)] },
-  { label: "AI", items: () => ["view.chat", "ai.newChat", "ai.inlineEdit", "-", "codex.new", "claude.new", "gemini.new", "ai.providers", "-", "claude.continue", "claude.resume", "claude.addSelection", "-", "ai.model", "ai.autocomplete", "-", "ai.acceptAll", "ai.rejectAll", "ai.autoApprove", "-", "ai.credits", "ai.key"] },
+  { label: "AI", items: () => ["view.chat", "ai.newChat", "ai.inlineEdit", "-", "ai.newCLI", "ai.sendChatToCLI", "-", "ai.model", "ai.providers"] },
   { label: "Git", items: () => ["git.commit", "git.commitPush", "git.message", "-", "git.pull", "git.push", "git.sync", "git.fetch", "-", "git.checkout", "git.refresh"] },
   { label: "Help", items: () => ["help.getStarted", "help.shortcuts", "help.patchNotes", "help.checkUpdates", "help.about", "-", "dev.reload", "dev.revealSettingsFolder"] },
 ]);

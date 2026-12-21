@@ -64,7 +64,7 @@ let active: Tab | null = null;
 export let editor: monaco.editor.IStandaloneCodeEditor;
 let diffEditor: monaco.editor.IStandaloneDiffEditor;
 let tabsEl: HTMLElement, crumbsEl: HTMLElement, editorEl: HTMLElement, diffEl: HTMLElement, diffBarEl: HTMLElement, welcomeEl: HTMLElement, customEl: HTMLElement;
-let sideBySide = true;
+let sideBySide = false;
 
 const key = (p: string) => normalize(p).toLowerCase();
 
@@ -128,7 +128,7 @@ export function initEditor(host: HTMLElement) {
 
   editor = monaco.editor.create(editorEl, { model: null, ...editorOptions() });
   installReview(editor, editorEl.parentElement!, tabBar, activeFile);
-  diffEditor = monaco.editor.createDiffEditor(diffEl, { ...editorOptions(), originalEditable: false, renderSideBySide: true, ignoreTrimWhitespace: false, renderOverviewRuler: true });
+  diffEditor = monaco.editor.createDiffEditor(diffEl, { ...editorOptions(), originalEditable: false, renderSideBySide: sideBySide, ignoreTrimWhitespace: false, renderOverviewRuler: true });
 
   // JS/TS: be permissive so projects without a tsconfig still get useful IntelliSense.
   const tsDefaults = (monaco as any).typescript ?? (monaco.languages as any).typescript;

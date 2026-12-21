@@ -11,6 +11,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { activeFile, getFileContent, setFileContent, openFile, openDiff, closeDiff, handlePathMoved, editor, monaco, openCustomTab, setCustomTabTitle } from "./editor";
 import { activityUI, beginTiming, endTiming, type Tokens } from "./chatActivity";
 import { installChatWindow } from "./chatWindow";
+import { handoffText, cleanPrompt } from "./chatHandoff";
+import { openAgentSession, providers, type Provider } from "./agentTabs";
 import { open as openFiles } from "@tauri-apps/plugin-dialog";
 import { pickFile as pickWorkspaceFile } from "./palette";
 import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, chipIcon, chipTitle, sameCtx, initMentions, initSlashCommands, SlashItem, notePlainPaste, htmlToText } from "./chatInput";
@@ -3055,6 +3057,8 @@ export function initAgent(host: HTMLElement) {
         const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
         chatTabsEl.scrollLeft += delta * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? chatTabsEl.clientWidth : 1);
        } }),
+      h("button", { class: "icon-btn chat-to-cli", title: "Send Chat to CLI", "aria-label": "Send Chat to CLI", onclick: sendChatToCLI },
+        icon("terminal"), h("span", null, "Send Chat to CLI")),
       iconButton("add", "New Chat (Ctrl+Shift+L)", () => newChat()),
       iconButton("fold-down", "Compact chat: summarize older turns to save tokens", () => void compactNow()),
       iconButton("history", "Chat History", () => showHistory()),
@@ -3100,6 +3104,49 @@ export function initAgent(host: HTMLElement) {
     void attachPaths(chat, [p as string]);
   });
   render();
+}
+
+/** Snapshot the current conversation only. Never forward a queued message or the unsent composer. */
+export function sendChatToCLI() {
+  const root = state.root;
+  if (!root) return toast("Open a workspace folder before sending a chat to a CLI.");
+  const text = handoffText(chat.messages.map(m => ({
+    role: m.role, display: m.display, content: m.content, nudge: m.nudge,
+    references: m.ctx?.flatMap(c => {
+      if (!["file", "folder", "selection"].includes(c.kind) || !k(c.path).startsWith(k(root) + "\\")) return [];
+      const lines = c.startLine ? `:${c.startLine}${c.endLine && c.endLine !== c.startLine ? "-" + c.endLine : ""}` : "";
+      return [relative(root, c.path) + lines];
+    }),
+    plans: m.tool_calls?.filter(t => t.function.name === "propose_plan").map(t => {
+      const { title, plan } = planArgs(t);
+      return title + "\n" + plan;
+    }),
+  })), mode);
+  if (!text) return toast("Send a message in this chat first.");
+  const preview = h("textarea", { class: "field", value: text, spellcheck: false, "aria-label": "Chat to transfer" });
+  const close = () => { overlay.remove(); inputEl.focus(); };
+  function transfer(provider: Provider) {
+    const draft = cleanPrompt(preview.value);
+    if (!draft) { preview.focus(); return; }
+    if (state.root !== root) { close(); return toast("Workspace changed. Open the chat again."); }
+    overlay.remove();
+    bus.emit("toggle-chat", false);
+    void openAgentSession(provider, [], draft);
+  }
+  const overlay = h("div", { class: "overlay center" },
+    h("div", { class: "dialog chat-transfer", role: "dialog", "aria-modal": "true", "aria-label": "Send Chat to CLI" },
+      h("strong", null, "Send Chat to CLI"),
+      h("span", null, "Review or edit the text below. Choose a new tab, then paste when the CLI is ready."),
+      running() && h("span", { class: "muted small" }, "This chat is still running. The preview only includes messages so far."),
+      preview,
+      h("span", { class: "muted small" }, "Includes workspace references and proposed plans. Excludes attachment contents, tool logs and unsent messages."),
+      h("div", { class: "dialog-actions" },
+        h("button", { class: "btn", onclick: close }, "Cancel"),
+        ...(Object.keys(providers) as Provider[]).map(id =>
+          h("button", { class: "btn primary", onclick: () => transfer(id) }, providers[id].name)))));
+  overlay.addEventListener("keydown", e => { if (e.key === "Escape") close(); e.stopPropagation(); });
+  document.body.append(overlay);
+  preview.focus();
 }
 
 /** Ctrl+L: open the chat and focus it, attaching the editor selection if there is one. */
