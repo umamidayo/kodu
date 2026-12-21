@@ -3,7 +3,7 @@
 // Each file name is the asset key Kodu sends, so upload them as-is at
 // discord.com/developers -> your application -> Rich Presence -> Art Assets.
 // Logos live in assets/discord/logos/<key>.svg (devicon, MIT; toml from simple-icons, CC0;
-// luau/sql/file drawn here). Keys and tints come from src/presenceIcons.json; kodu.png is src-tauri/icon.svg.
+// luau/sql/file drawn here). Keys and tints come from src/presenceIcons.json. Kodu uses the Tauri icon.
 //   node scripts/discord-assets.mjs
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -29,12 +29,13 @@ function tint(body, color) {
   return `<g fill="${color}">${body.replace(/fill="(?!none)[^"]*"/g, `fill="${color}"`).replace(/fill:\s*#[0-9a-fA-F]{3,6}/g, `fill:${color}`)}</g>`;
 }
 
-// Same tile as the app icon so the large image and the small Kodu badge match.
+// Language badges keep their original dark tiles.
 const tile = (content) => `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${SIZE} ${SIZE}">
   <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#20242f"/><stop offset="1" stop-color="#14161c"/></linearGradient></defs>
   <rect width="${SIZE}" height="${SIZE}" rx="116" fill="url(#bg)"/>${content}</svg>`;
 
-writeFileSync(join(out, "kodu.png"), render(readFileSync(join(root, "src-tauri", "icon.svg"), "utf8")));
+const ghost = readFileSync(join(root, "src-tauri", "icons", "icon.png"));
+writeFileSync(join(out, "kodu.png"), ghost);
 
 const icons = JSON.parse(readFileSync(join(root, "src", "presenceIcons.json"), "utf8"));
 for (const [key, icon] of Object.entries(icons)) {
@@ -48,40 +49,37 @@ for (const [key, icon] of Object.entries(icons)) {
 /** Prefixes ids so several logos can share one SVG without their gradients colliding. */
 const scope = (body, p) => body.replace(/id="([^"]+)"/g, `id="${p}$1"`).replace(/url\(#([^)]+)\)/g, `url(#${p}$1)`).replace(/href="#([^"]+)"/g, `href="#${p}$1"`);
 
-function cover() {
-  const W = 1024, H = 576;
-  const app = inner(readFileSync(join(root, "src-tauri", "icon.svg"), "utf8"));
-  // A tilted wall of language tiles on the right, fading out toward the text.
-  const wall = ["vue", "dart", "php", "zig", "ts", "py", "css", "swift", "rs", "js", "go", "kt", "cpp", "luau", "java", "rb", "gd", "html", "cs", "lua"];
-  const T = 112, GAP = 26, COLS = 4;
-  const tiles = wall.map((key, i) => {
-    const { viewBox, body } = inner(readFileSync(join(out, "logos", `${key}.svg`), "utf8"));
-    const icon = icons[key];
-    const col = i % COLS, row = Math.floor(i / COLS);
-    const x = col * (T + GAP) + (row % 2) * ((T + GAP) / 2), y = row * (T + GAP);
-    const logo = scope(icon.tint ? tint(body, icon.tint) : body, `l${i}_`);
-    return `<g transform="translate(${x} ${y})"><rect width="${T}" height="${T}" rx="28" fill="#1a1e28" stroke="#2a3040" stroke-width="1.5"/>
-      <svg x="30" y="30" width="${T - 60}" height="${T - 60}" viewBox="${viewBox}">${logo}</svg></g>`;
-  }).join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
-  <defs>
-    <linearGradient id="cbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b1f2b"/><stop offset="1" stop-color="#0e1015"/></linearGradient>
-    <radialGradient id="glow" cx="0.22" cy="0.42" r="0.55"><stop offset="0" stop-color="#7c8cff" stop-opacity="0.22"/><stop offset="1" stop-color="#7c8cff" stop-opacity="0"/></radialGradient>
-    <linearGradient id="fade" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="0.45" stop-color="#fff" stop-opacity="0.55"/><stop offset="1" stop-color="#fff" stop-opacity="0.9"/></linearGradient>
-    <mask id="wallmask"><rect x="470" width="${W - 470}" height="${H}" fill="url(#fade)"/></mask>
-    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#c9d4ff"/></linearGradient>
-    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#7cb7ff"/><stop offset="1" stop-color="#8f7bff"/></linearGradient>
-  </defs>
-  <rect width="${W}" height="${H}" fill="url(#cbg)"/>
-  <rect width="${W}" height="${H}" fill="url(#glow)"/>
-  <g mask="url(#wallmask)"><g transform="translate(585 -95) rotate(-14)">${tiles}</g></g>
-  <svg x="88" y="142" width="132" height="132" viewBox="${app.viewBox}">${scope(app.body, "app_")}</svg>
-  <text x="84" y="370" font-family="Segoe UI Variable Display, Segoe UI, sans-serif" font-weight="700" font-size="96" letter-spacing="-2" fill="url(#word)">Kodu</text>
-  <rect x="90" y="398" width="64" height="5" rx="2.5" fill="url(#bar)"/>
-  <text x="88" y="448" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="30" fill="#c3cad8">The AI-native code editor</text>
-  <text x="88" y="486" font-family="Segoe UI Variable Text, Segoe UI, sans-serif" font-size="20" fill="#7d879b">Describe it. Build it. Ship it.</text>
-</svg>`;
+function cover(wide = false) {
+  const banner = readFileSync(join(out, "artwork", "banner.png")).toString("base64");
+  // Stagger the rows, leaving the middle open for the mascot and lettering.
+  // Use each badge once, with the same colors and silhouettes as the file icons.
+  const keys = wide ? ["ts", "py", "cpp", "rs", "js", "lua", "go", "html", "jsx", "css", "cs", "vue"] : Object.keys(icons);
+  const rows = wide ? [4, 4, 4] : [8, 7, 2, 2, 7, 8];
+  if (keys.length !== rows.reduce((a, b) => a + b)) throw new Error("Update the Discord cover layout for the new icon count");
+  let i = 0;
+  const pattern = rows.map((count, row) => Array.from({ length: count }, (_, col) => {
+    const n = i++;
+    const key = keys[(n * 13) % keys.length];
+    const { viewBox, body } = inner(readFileSync(join(out, "logos", key + ".svg"), "utf8"));
+    const source = icons[key].tint ? tint(body, icons[key].tint) : body;
+    const inset = row === 2 ? 74 : 128;
+    const x = wide ? [48, 158, 866, 976][col] + (row === 1 ? 13 : -5)
+      : count === 2 ? (col ? 1024 - inset : inset) : 512 + (col - (count - 1) / 2) * 128;
+    const y = 48 + row * 96 + [0, 6, -7, 3, -4][n % 5];
+    const angle = [-12, 8, -5, 13, -9, 4, 10][n % 7];
+    const size = [46, 40, 48, 43, 50][n % 5];
+    return `<g transform="translate(${x},${y}) rotate(${angle})">
+      <svg x="${-size/2}" y="${-size/2}" width="${size}" height="${size}" viewBox="${viewBox}">${scope(source, "badge" + n + "_")}</svg>
+    </g>`;
+  }).join("")).join("");
+  const height = wide ? 288 : 576;
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="${height}">
+    <defs><filter id="soft"><feColorMatrix type="saturate" values="0.45"/></filter></defs>
+    <image width="1024" height="${height}" preserveAspectRatio="xMidYMid slice" xlink:href="data:image/png;base64,${banner}"/>
+    <g opacity="0.15" filter="url(#soft)">${pattern}</g>
+  </svg>`;
 }
 
-writeFileSync(join(out, "cover.png"), new Resvg(cover(), { fitTo: { mode: "width", value: 1024 }, font: { loadSystemFonts: true, defaultFontFamily: "Segoe UI" } }).render().asPng());
+writeFileSync(join(out, "cover.png"), new Resvg(cover()).render().asPng());
+writeFileSync(join(root, "assets", "github-banner.png"), new Resvg(cover(true)).render().asPng());
 console.log(`Wrote ${Object.keys(icons).length + 1} icons and cover.png to ${out}`);

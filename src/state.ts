@@ -1,5 +1,6 @@
 // Global app state, settings and a minimal event bus.
 import { fs, join } from "./api";
+import { invoke } from "@tauri-apps/api/core";
 
 export interface Settings {
   /** Theme id, e.g. "kodu-dark", "one-dark", "dracula" (see themes.ts). */
@@ -23,7 +24,13 @@ export interface Settings {
   /** Terminal profile id: "powershell", "pwsh", "cmd", "gitbash" or "wsl". */
   "terminal.defaultProfile": string;
   "terminal.fontSize": number;
-  /** Model for the chat agent (any Vercel AI Gateway model id). */
+  "ai.gatewayEnabled": boolean;
+  "ai.planOnly": boolean;
+  "ai.commitModel": string;
+  "ai.mergeModel": string;
+  "ai.summaryModel": string;
+  "ai.titleModel": string;
+  /** Provider-qualified model for the chat agent. */
   "ai.chatModel": string;
   /** Model for Plan mode ("" = same as the Agent model). */
   "ai.planModel": string;
@@ -33,7 +40,7 @@ export interface Settings {
   "ai.models": string[];
   "ai.autocomplete": boolean;
   "ai.autocompleteModel": string;
-  /** Model for inline edit (Ctrl+K) and commit messages. */
+  /** Model for inline edit (Ctrl+K). */
   "ai.editModel": string;
   /** Let the agent run terminal commands without asking. */
   "ai.autoApproveCommands": boolean;
@@ -96,7 +103,13 @@ export const defaultSettings: Settings = {
   "explorer.autoReveal": true,
   "terminal.defaultProfile": "powershell",
   "terminal.fontSize": 13,
-  "ai.chatModel": "openai/gpt-5-mini",
+  "ai.gatewayEnabled": false,
+  "ai.planOnly": false,
+  "ai.chatModel": "codex-cli/default",
+  "ai.commitModel": "codex-cli/default",
+  "ai.mergeModel": "codex-cli/default",
+  "ai.summaryModel": "codex-cli/default",
+  "ai.titleModel": "local/title",
   "ai.planModel": "",
   "ai.askModel": "",
   "ai.models": [
@@ -110,9 +123,9 @@ export const defaultSettings: Settings = {
     "openai/gpt-5.3-codex",
     "google/gemini-3.5-flash",
   ],
-  "ai.autocomplete": true,
-  "ai.autocompleteModel": "mistral/codestral",
-  "ai.editModel": "openai/gpt-5-mini",
+  "ai.autocomplete": false,
+  "ai.autocompleteModel": "ollama/qwen2.5-coder:1.5b",
+  "ai.editModel": "codex-cli/default",
   "ai.autoApproveCommands": false,
   "ai.maxSteps": 40,
   "ai.maxStepsCeiling": 200,
@@ -124,7 +137,7 @@ export const defaultSettings: Settings = {
   "ai.subagentMaxSteps": 25,
   /** Semantic codebase index (opt-in: embedding the workspace costs tokens). */
   "ai.indexEnabled": false,
-  "ai.indexModel": "openai/text-embedding-3-small",
+  "ai.indexModel": "ollama/embeddinggemma",
   "discord.presence": false,
   "discord.clientId": "",
   "discord.showRepository": true,
@@ -172,6 +185,16 @@ export async function loadSettings() {
     // Allow // comments in the settings file.
     const parsed = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ""));
     state.settings = { ...defaultSettings, ...parsed };
+    if (state.settings["ai.planOnly"]) state.settings["ai.gatewayEnabled"] = false;
+    // Upgrade once. Keep existing paid routes for configured Gateway users.
+    // Never silently redirect an existing user's code to another account.
+    if (parsed["ai.gatewayEnabled"] === undefined) {
+      state.settings["ai.gatewayEnabled"] = !state.settings["ai.planOnly"] && await invoke<boolean>("ai_key_status").catch(() => false);
+      state.settings["ai.commitModel"] = parsed["ai.commitModel"] || state.settings["ai.editModel"];
+      state.settings["ai.mergeModel"] = parsed["ai.mergeModel"] || state.settings["ai.editModel"];
+      state.settings["ai.summaryModel"] = parsed["ai.summaryModel"] || state.settings["ai.editModel"];
+      await fs.writeFile(state.settingsPath, JSON.stringify(state.settings, null, 2)).catch(console.error);
+    }
   } catch {
     state.settings = { ...defaultSettings };
     await fs.writeFile(state.settingsPath, JSON.stringify(defaultSettings, null, 2)).catch(() => {});
@@ -180,8 +203,15 @@ export async function loadSettings() {
 }
 
 export async function updateSetting<K extends keyof Settings>(key: K, value: Settings[K]) {
-  state.settings[key] = value;
-  await fs.writeFile(state.settingsPath, JSON.stringify(state.settings, null, 2));
+  await updateSettings({ [key]: value });
+}
+
+let pendingSave = Promise.resolve();
+export async function updateSettings(patch: Partial<Settings>) {
+  Object.assign(state.settings, patch);
+  const data = JSON.stringify(state.settings, null, 2);
+  pendingSave = pendingSave.catch(() => {}).then(() => fs.writeFile(state.settingsPath, data));
+  await pendingSave;
   bus.emit("settings");
 }
 

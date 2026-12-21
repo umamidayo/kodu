@@ -1,10 +1,10 @@
 // AI features inside the editor: ghost-text autocomplete and inline edit (Ctrl+K).
-import { invoke } from "@tauri-apps/api/core";
 import { monaco, editor, openDiff, closeDiff, openFile, languageName } from "./editor";
 import { state, bus } from "./state";
 import { relative } from "./api";
 import { h, icon, toast } from "./ui";
-import { complete, noteUsage } from "./ai";
+import { complete } from "./ai";
+import { backend } from "./providers";
 
 let completionBusy = false;
 let lastStatus: "idle" | "loading" | "error" = "idle";
@@ -27,13 +27,16 @@ export function initAutocomplete() {
     async provideInlineCompletions(model, position, _context, token) {
       if (!state.settings["ai.autocomplete"] || model.uri.scheme !== "file" || completionBusy) return { items: [] };
       // Debounce: wait for a typing pause; Monaco cancels the token if the user keeps typing.
-      await new Promise((r) => setTimeout(r, 350));
-      if (token.isCancellationRequested) return { items: [] };
+      const model_ = state.settings["ai.autocompleteModel"];
+      const p = backend(model_);
+      if (p === "gateway" && !state.settings["ai.gatewayEnabled"]) return { items: [] };
+      await new Promise((r) => setTimeout(r, p === "gateway" || p === "ollama" ? 350 : 1200));
+      if (token.isCancellationRequested || completionBusy || !state.settings["ai.autocomplete"] ||
+          state.settings["ai.autocompleteModel"] !== model_) return { items: [] };
 
       const offset = model.getOffsetAt(position);
-      const full = model.getValue();
-      const prefix = full.slice(Math.max(0, offset - 6000), offset);
-      const suffix = full.slice(offset, offset + 2000);
+      const prefix = model.getValueInRange(monaco.Range.fromPositions(model.getPositionAt(Math.max(0, offset - 6000)), position));
+      const suffix = model.getValueInRange(monaco.Range.fromPositions(position, model.getPositionAt(offset + 2000)));
       const linePrefix = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
       const lineSuffix = model.getLineContent(position.lineNumber).slice(position.column - 1);
       // Don't complete in the middle of a word or when there's code right after the cursor (other than closers).
@@ -43,10 +46,10 @@ export function initAutocomplete() {
       const path = model.uri.fsPath;
       completionBusy = true;
       setStatus("loading");
+      const ac = new AbortController();
+      const cancel = token.onCancellationRequested(() => ac.abort());
       try {
-        const model_ = state.settings["ai.autocompleteModel"];
-        const res = await invoke<any>("ai_complete", {
-          body: {
+        const res = await complete({
             model: model_,
             max_tokens: 160,
             temperature: 0,
@@ -54,12 +57,10 @@ export function initAutocomplete() {
               { role: "system", content: "You are a code completion engine. You receive a file with a <CURSOR> marker. Reply with ONLY the exact text to insert at <CURSOR>: no explanations, no markdown fences, and never repeat code that is already before or after the cursor. Complete the current statement or the next few logical lines (at most ~8 lines). If nothing sensible should be inserted, reply with an empty message." },
               { role: "user", content: `File: ${state.root ? relative(state.root, path) : path} (${languageName(path)})\n\n${prefix}<CURSOR>${suffix}` },
             ],
-          },
-        });
-        noteUsage(model_, res?.usage);
+        }, ac.signal);
         setStatus("idle");
         if (token.isCancellationRequested) return { items: [] };
-        let text = stripFences(res?.choices?.[0]?.message?.content ?? "");
+        let text = stripFences(res);
         if (!text.trim()) return { items: [] };
         // Models sometimes echo the current line; drop the duplicated part.
         const trimmedPrefix = linePrefix.trimStart();
@@ -70,10 +71,12 @@ export function initAutocomplete() {
         if (!text.trim()) return { items: [] };
         return { items: [{ insertText: text, range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column) }] };
       } catch (err) {
+        if (token.isCancellationRequested) { setStatus("idle"); return { items: [] }; }
         setStatus("error");
         console.warn("autocomplete failed", err);
         return { items: [] };
       } finally {
+        cancel.dispose();
         completionBusy = false;
       }
     },

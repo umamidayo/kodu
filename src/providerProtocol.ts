@@ -1,0 +1,71 @@
+// Local CLIs return final answers. For Kodu agent steps they can also propose
+// named Kodu tools, which still go through the normal permission and review loop.
+type Property = { type?: string; enum?: unknown[] };
+export type FunctionTool = { function: { name: string; parameters?: { required?: string[]; properties?: Record<string, Property> } } };
+export interface ProviderResult {
+  text: string;
+  input?: number;
+  output?: number;
+}
+
+export function promptFor(messages: unknown, tools?: FunctionTool[], limit?: number) {
+  const format = tools?.length
+    ? 'You are the inference engine for Kodu. Respond only with a single JSON object. To answer use {"answer":"markdown text"}. To request Kodu tools use {"calls":[{"name":"read_file","arguments":{"path":"example.ts"}}]}. Use only tools in this list. Kodu will run them and send results on the next turn. Never invent a result.\n' + JSON.stringify(tools.map(t => t.function))
+    : "Return only the requested text, without a preamble." + (limit ? ` Keep the response under ${limit} tokens.` : "");
+  return `Do not use your own tools. The current directory is not the user's project. Follow the supplied system message.\n${format}\nConversation (JSON):\n${JSON.stringify(messages)}`;
+}
+
+function matches(value: unknown, schema?: Property) {
+  if (schema?.enum && !schema.enum.includes(value)) return false;
+  switch (schema?.type) {
+    case "array": return Array.isArray(value);
+    case "integer": return Number.isInteger(value);
+    case "object": return !!value && typeof value === "object" && !Array.isArray(value);
+    case "number": case "string": case "boolean": return typeof value === schema.type;
+    default: return true;
+  }
+}
+
+export function parseReply(text: string, tools: FunctionTool[]) {
+  if (!tools.length) return { content: text };
+  let reply;
+  try { reply = JSON.parse(text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")); }
+  catch { return { content: text }; } // Plain answers are display-only.
+  if (typeof reply?.answer === "string" || !Array.isArray(reply?.calls) || !reply.calls.length) {
+    return { content: typeof reply?.answer === "string" ? reply.answer : text };
+  }
+  if (reply.calls.length > 32) throw new Error("Too many tool calls in one provider response.");
+  const tool_calls = reply.calls.map((call: { name: string; arguments: unknown }, index: number) => {
+    const tool = tools.find(t => t.function.name === call?.name);
+    if (!tool) throw new Error(`Provider requested a tool unavailable in this mode: ${call?.name}`);
+    const args = call.arguments;
+    const schema = tool.function.parameters;
+    if (!args || typeof args !== "object" || Array.isArray(args) ||
+        schema?.required?.some(k => !Object.hasOwn(args, k)) ||
+        Object.entries(args).some(([key, value]) => !matches(value, schema?.properties?.[key]))) {
+      throw new Error(`Invalid arguments for ${call.name}`);
+    }
+    return { index, id: crypto.randomUUID(), type: "function", function: { name: call.name, arguments: JSON.stringify(args) } };
+  });
+  return { content: "", tool_calls };
+}
+
+// Only accept final assistant text. Progress lines and tool output never
+// become chat messages, edits or commit suggestions.
+export function cliResult(provider: string, line: string, prior?: ProviderResult): ProviderResult | undefined {
+  let e;
+  try { e = JSON.parse(line); } catch { return prior; }
+  if (provider === "codex") {
+    if (e?.type === "item.completed" && e.item?.type === "agent_message") return { text: e.item.text };
+    if (e?.type === "turn.failed") throw new Error(e.error?.message || "Codex turn failed.");
+    if (prior && e?.type === "turn.completed") return { ...prior, input: e.usage?.input_tokens, output: e.usage?.output_tokens };
+  } else if (provider === "claude" && e?.type === "result") {
+    if (e.is_error) throw new Error(e.result || "Claude Code failed.");
+    return { text: e.result, input: e.usage?.input_tokens, output: e.usage?.output_tokens };
+  } else if (provider === "gemini") {
+    const result = e?.event === "result" ? e.result : e;
+    if (result?.error) throw new Error(result.error.message || String(result.error));
+    if (typeof result?.response === "string") return { text: result.response };
+  }
+  return prior;
+}

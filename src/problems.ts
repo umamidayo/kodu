@@ -1,11 +1,12 @@
 // Problems: reads Monaco markers for any file (closed files included, via a temporary
 // model + language worker), and drives the `get_problems` agent tool plus the
 // status-bar problems quick-pick.
-import { monaco } from "./editor";
-import { state, bus } from "./state";
+import { activeFile, editor, getFileContent, monaco, openFile } from "./editor";
+import { state } from "./state";
 import { pick } from "./palette";
 import { relative, join } from "./api";
-import { openFile, getFileContent } from "./editor";
+import { toast } from "./ui";
+import type { Ctx } from "./chatInput";
 
 export interface Problem {
   path: string;
@@ -33,18 +34,22 @@ function sevOf(s: monaco.MarkerSeverity): Problem["severity"] {
   return s >= monaco.MarkerSeverity.Error ? "error" : s >= monaco.MarkerSeverity.Warning ? "warning" : "info";
 }
 
+function problem(path: string, m: monaco.editor.IMarkerData, owner?: string): Problem {
+  return {
+    path: state.root ? relative(state.root, path) : path,
+    line: m.startLineNumber, col: m.startColumn,
+    severity: sevOf(m.severity), message: m.message,
+    code: typeof m.code === "object" ? m.code.value : String(m.code ?? ""),
+    source: m.source || owner,
+  };
+}
+
 /** All markers of open models, plus (optionally) a specific closed file's. */
 export function openProblems(): Problem[] {
   const out: Problem[] = [];
   for (const m of monaco.editor.getModelMarkers({})) {
     const path = m.resource.fsPath || m.resource.path;
-    out.push({
-      path: state.root ? relative(state.root, path) : path,
-      line: m.startLineNumber, col: m.startColumn,
-      severity: sevOf(m.severity), message: m.message,
-      code: typeof m.code === "object" ? m.code.value : String(m.code ?? ""),
-      source: m.owner,
-    });
+    out.push(problem(path, m, m.owner));
   }
   return out.sort((a, b) => (a.severity === b.severity ? a.path.localeCompare(b.path) : a.severity === "error" ? -1 : b.severity === "error" ? 1 : 0));
 }
@@ -110,10 +115,59 @@ function filterSev(list: Problem[], severity?: string): Problem[] {
   return list.filter((p) => p.severity !== "info");
 }
 
+export type FixProblem = (text: string, ctx: Ctx[]) => void;
+
+function requestFix(fix: FixProblem, p: Problem, model?: monaco.editor.ITextModel) {
+  const ctx: Ctx[] = [];
+  if (model) {
+    // Read only a small window of the live buffer, including unsaved changes.
+    const offset = model.getOffsetAt({ lineNumber: p.line, column: p.col });
+    const start = model.getPositionAt(Math.max(offset - 1600, model.getOffsetAt({ lineNumber: Math.max(1, p.line - 3), column: 1 })));
+    const last = Math.min(model.getLineCount(), p.line + 3);
+    const end = model.getPositionAt(Math.min(offset + 1600, model.getOffsetAt({ lineNumber: last, column: model.getLineMaxColumn(last) })));
+    ctx.push({ kind: "selection", path: model.uri.fsPath, startLine: start.lineNumber, endLine: end.lineNumber,
+      text: model.getValueInRange(monaco.Range.fromPositions(start, end)) });
+  }
+  const code = [p.source, p.code].filter(Boolean).join(" ");
+  fix(`Fix this ${p.severity} in ${p.path}:${p.line}:${p.col}${code ? " (" + code + ")" : ""}\n${p.message}\n\nCheck the current code first and verify the fix.`, ctx);
+}
+
+/** Monaco renders isAI actions directly in the diagnostic hover and in Quick Fix. */
+export function initProblemFixes(fix: FixProblem) {
+  const id = "kodu.fixProblem";
+  const title = "Fix with AI";
+  monaco.editor.registerCommand(id, (_, modelId: string, version: number, marker: monaco.editor.IMarkerData) => {
+    editor.trigger(id, "editor.action.hideHover", null);
+    const file = activeFile();
+    if (!file || file.model.id !== modelId || file.model.getVersionId() !== version ||
+        !monaco.editor.getModelMarkers({ resource: file.model.uri }).some(m =>
+          monaco.Range.equalsRange(m, marker) && m.message === marker.message && m.severity === marker.severity)) {
+      return toast("The diagnostic changed. Open it again to request a fix.");
+    }
+    requestFix(fix, problem(file.path, marker), file.model);
+  });
+  monaco.languages.registerCodeActionProvider("*", {
+    provideCodeActions(model, range, context) {
+      if (!context.markers.length || model.uri.scheme !== "file" || activeFile()?.model !== model) return;
+      // Adjacent markers can touch the requested range. Prefer the exact hovered one.
+      const exact = context.markers.filter(m => monaco.Range.equalsRange(m, range));
+      const [marker] = (exact.length ? exact : context.markers)
+        .filter(m => m.severity >= monaco.MarkerSeverity.Warning)
+        .sort((a, b) => b.severity - a.severity);
+      if (!marker) return;
+      return {
+        actions: [{ title, kind: "quickfix", isAI: true, diagnostics: [marker],
+          command: { id, title, arguments: [model.id, model.getVersionId(), marker] } }],
+        dispose() {},
+      };
+    },
+  }, { providedCodeActionKinds: ["quickfix"] });
+}
+
 // ---------------- Status-bar quick-pick ----------------
 
 /** The problems picker behind the status-bar item; "Fix with AI" sends the selection to the agent. */
-export async function showProblems() {
+export async function showProblems(sendFix: FixProblem) {
   const list = openProblems();
   if (!list.length) return;
   const items = list.slice(0, 100).map((p, i) => ({
@@ -128,7 +182,7 @@ export async function showProblems() {
   ], { placeholder: `${list.length} problem${list.length > 1 ? "s" : ""} in open files` });
   if (!chosen) return;
   if (chosen.id === -1) {
-    bus.emit("chat-send", `Fix these problems in open files:\n${formatProblems(list, 20)}`);
+    sendFix(`Fix these problems in open files:\n${formatProblems(list, 20)}`, []);
     return;
   }
   const p = list[chosen.id];
@@ -141,7 +195,7 @@ export async function showProblems() {
     const abs = state.root ? join(state.root!, ...p.path.split("/")) : p.path;
     void openFile(abs, { line: p.line, col: p.col });
   } else {
-    bus.emit("chat-send", `Fix this problem in ${p.path}:${p.line}:${p.col}:\n${p.severity}: ${p.message}${p.code ? ` (${p.code})` : ""}`);
+    requestFix(sendFix, p);
   }
 }
 

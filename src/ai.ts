@@ -1,6 +1,13 @@
-// Client for the Vercel AI Gateway, proxied through the Rust backend (which holds the API key).
+// Dispatch by provider. Only Gateway models use the Rust API key proxy.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { state } from "./state";
+import { backend } from "./providers";
+import { providerRequest } from "./providerRequests";
+
+function requireGateway() {
+  if (!state.settings["ai.gatewayEnabled"]) throw new Error("Vercel Gateway is off. Choose a provider in Settings → AI.");
+}
 
 export interface ToolCall {
   id: string;
@@ -51,23 +58,43 @@ function ensureListener() {
 
 /** Streams a chat completion; `onData` receives each parsed SSE chunk. */
 export async function streamChat(body: Record<string, unknown>, onData: (chunk: any) => void, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  if (backend(String(body.model)) !== "gateway") {
+    const { delta, usage } = await providerRequest(body, signal);
+    if (!signal?.aborted) onData({ choices: [{ delta }], usage });
+    return;
+  }
+  requireGateway();
   await ensureListener();
   const id = crypto.randomUUID();
   const done = new Promise<void>((resolve, reject) => streams.set(id, { onData, resolve, reject }));
-  signal?.addEventListener("abort", () => {
-    void invoke("ai_cancel", { id });
-    const s = streams.get(id);
+  const cancel = () => {
+    void invoke("ai_cancel", { id }).catch(() => {});
+    streams.get(id)?.resolve();
+  };
+  if (signal?.aborted) { streams.delete(id); return; }
+  signal?.addEventListener("abort", cancel);
+  void invoke("ai_stream", { id, body: { ...body, stream: true, stream_options: { include_usage: true } } })
+    .catch(err => streams.get(id)?.reject(new Error(String(err))));
+  try { await done; }
+  finally {
     streams.delete(id);
-    s?.resolve();
-  });
-  void invoke("ai_stream", { id, body: { ...body, stream: true, stream_options: { include_usage: true } } });
-  return done;
+    signal?.removeEventListener("abort", cancel);
+  }
 }
 
 /** Non-streaming completion; returns the assistant text. */
-export async function complete(body: Record<string, unknown>): Promise<string> {
+export async function complete(body: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw new Error("Cancelled");
+  if (backend(String(body.model)) !== "gateway") {
+    const { delta } = await providerRequest(body, signal);
+    recordModelStats(String(body.model), {});
+    return delta.content;
+  }
+  requireGateway();
   const res = await invoke<any>("ai_complete", { body });
   noteUsage(String(body.model), res?.usage);
+  recordModelStats(String(body.model), { cost: costOf(String(body.model), res?.usage) });
   return res?.choices?.[0]?.message?.content ?? "";
 }
 
@@ -98,6 +125,7 @@ const infos = new Map<string, ModelInfo>();
 let modelsLoading: Promise<void> | null = null;
 
 export function loadModels(force = false): Promise<void> {
+  if (!state.settings["ai.gatewayEnabled"]) return Promise.resolve();
   if (modelsLoading && !force) return modelsLoading;
   modelsLoading = (async () => {
     try {
@@ -154,6 +182,9 @@ export interface ModelStats {
 }
 
 const STATS_KEY = "kodu:modelStats";
+export function allModelStats() {
+  return readJson<Record<string, ModelStats>>(STATS_KEY, {});
+}
 function readJson<T>(key: string, fallback: T): T {
   try { return JSON.parse(localStorage.getItem(key) ?? "") as T; } catch { return fallback; }
 }
@@ -202,6 +233,7 @@ export function accessFromError(err: unknown): Access | null {
 
 /** Sends a tiny request to see whether the model works with your account (costs a tiny fraction of a cent). */
 export async function checkAccess(id: string): Promise<Access> {
+  requireGateway();
   let s: Access = "ok";
   try {
     await invoke<any>("ai_complete", { body: { model: id, max_tokens: 16, messages: [{ role: "user", content: "Reply with OK." }] } });
@@ -240,6 +272,7 @@ export function onCost(fn: () => void) {
 }
 
 export async function getCredits(): Promise<{ balance: number; used: number } | null> {
+  if (!state.settings["ai.gatewayEnabled"]) return null;
   try {
     const r = await invoke<any>("ai_get", { path: "/credits" });
     return { balance: Number(r.balance), used: Number(r.total_used) };

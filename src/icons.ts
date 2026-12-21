@@ -1,4 +1,5 @@
 // Colored file and folder icons, drawn as small inline SVGs so they stay crisp at any zoom.
+import ghost from "../src-tauri/icons/128x128.png";
 
 type Icon = { badge: string; color: string; text?: string } | { glyph: string; color: string };
 
@@ -130,15 +131,14 @@ export function folderIconEl(name: string, open: boolean): HTMLElement {
   return el;
 }
 
-let markId = 0;
-/** The Kodu mark (the app icon's glyph without its tile): a stem in the text color and a gradient chevron. */
+/** Use the same transparent ghost as the desktop icon. */
 export function koduMark(cls = "kodu-mark"): HTMLSpanElement {
   const el = document.createElement("span");
   el.className = cls;
-  const id = `kodu-accent-${markId++}`;
-  el.innerHTML = `<svg viewBox="128 104 264 304" width="1em" height="1em" aria-hidden="true">`
-    + `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7cb7ff"/><stop offset="1" stop-color="#8f7bff"/></linearGradient></defs>`
-    + `<path d="M176 152V360" stroke="currentColor" stroke-width="48" stroke-linecap="round"/>`
-    + `<path d="M344 152 248 256 344 360" fill="none" stroke="url(#${id})" stroke-width="48" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const img = new Image();
+  img.src = ghost;
+  img.alt = "";
+  img.draggable = false;
+  el.append(img);
   return el;
 }

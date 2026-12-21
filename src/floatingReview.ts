@@ -29,6 +29,9 @@ export function installReview(editor: monaco.editor.IStandaloneCodeEditor, stack
   tabBar.append(trigger);
   stack.append(box);
   const highlight = editor.createDecorationsCollection();
+  // Independent from the floating comparison so closing it never hides the gutter.
+  const markers = editor.createDecorationsCollection();
+  let gitStatus = new Map<string, string>();
   let file: FileRef | null = null;
   let base: string | undefined;
   let hunks: Hunk[] = [];
@@ -68,19 +71,48 @@ export function installReview(editor: monaco.editor.IStandaloneCodeEditor, stack
     hide();
     editor.focus();
   }
+  function paintMarkers() {
+    if (!file || file.model !== editor.getModel() || file.model.isDisposed()) return markers.clear();
+    const model = file.model;
+    const colors = getComputedStyle(document.documentElement);
+    const green = colors.getPropertyValue("--git-u").trim() || "#73c991";
+    const red = colors.getPropertyValue("--git-c").trim() || "#e4676b";
+    const mark = (first: number, last: number, css: string, color: string): monaco.editor.IModelDeltaDecoration => ({
+      range: new monaco.Range(first, 1, last, model.getLineMaxColumn(last)),
+      options: {
+        isWholeLine: true,
+        linesDecorationsClassName: css,
+        minimap: { color, position: monaco.editor.MinimapPosition.Gutter },
+        stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+      },
+    });
+    if (base === undefined && state.root && gitStatus.get(relative(state.root, file.path)) === "U" && model.getValueLength()) {
+      // Untracked files have no index entry. Don't offer "revert" for their whole contents.
+      const end = model.getLineCount();
+      markers.set([mark(1, end > 1 && !model.getLineLength(end) ? end - 1 : end, "review-line-marker", green)]);
+      return;
+    }
+    markers.set(hunks.map(h => {
+      if (h.after) return mark(h.first, h.last, "review-line-marker", green);
+      const end = model.getPositionAt(h.offset).column > 1;
+      return mark(h.first, h.first, end ? "review-delete-end" : "review-delete-start", red);
+    }));
+  }
   function compute() {
     hide();
     hunks = []; updateCount();
-    if (!file || base === undefined || file.model.isDisposed()) return;
+    if (!file || file.model.isDisposed() || file.model !== editor.getModel()) return markers.clear();
+    if (base === undefined) return paintMarkers();
     const model = file.model;
     version = model.getVersionId();
-    if (model.getValueLength() > 2_000_000) return;
+    if (model.getValueLength() > 2_000_000) return markers.clear();
     const text = model.getValue();
     hunks = changes(base, text).map(change => ({
       ...change,
       first: model.getPositionAt(change.offset).lineNumber,
       last: model.getPositionAt(change.offset + Math.max(0, change.after.length - 1)).lineNumber,
     }));
+    paintMarkers();
     updateCount();
   }
   async function readIndex(f: FileRef) {
@@ -99,12 +131,17 @@ export function installReview(editor: monaco.editor.IStandaloneCodeEditor, stack
     if (!f || f.model !== file?.model || f.path !== file?.path) {
       file = f;
       base = undefined;
+      markers.clear();
       hunks = []; updateCount();
       hide();
     }
     if (!f || f.model.getValueLength() > 2_000_000) return;
     const next = await readIndex(f);
-    if (id !== request || f.model !== active()?.model || next === base) return;
+    if (id !== request || f.model !== active()?.model) return;
+    if (next === base) {
+      if (next === undefined) paintMarkers();
+      return;
+    }
     base = next;
     compute();
   }
@@ -127,7 +164,7 @@ export function installReview(editor: monaco.editor.IStandaloneCodeEditor, stack
       })
       .catch(() => { /* Keep the plain text for unsupported languages. */ });
   }
-  bus.on("theme", paintPrevious);
+  bus.on("theme", () => { paintPrevious(); paintMarkers(); });
   editor.onDidChangeModelLanguage(paintPrevious);
   let anchor = { lineNumber: 1, column: 1 };
   function positionReview() {
@@ -174,7 +211,6 @@ export function installReview(editor: monaco.editor.IStandaloneCodeEditor, stack
       options: {
         isWholeLine: true,
         className: after ? "review-active-lines" : atEnd ? "review-gap-after" : "review-gap-before",
-        linesDecorationsClassName: after ? "review-line-marker" : undefined,
         stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
       },
     }]);
@@ -220,8 +256,8 @@ export function installReview(editor: monaco.editor.IStandaloneCodeEditor, stack
   hide();
   updateCount();
   bus.on("active-editor", refresh);
-  bus.on("git-status", refresh);
-  editor.onDidChangeModel(() => { hide(); hunks = []; updateCount(); base = undefined; });
+  bus.on("git-status", status => { gitStatus = status as Map<string, string>; void refresh(); });
+  editor.onDidChangeModel(() => { window.clearTimeout(timer); markers.clear(); hide(); hunks = []; updateCount(); base = undefined; });
   editor.onDidChangeModelContent(() => {
     hide();
     hunks = []; updateCount();

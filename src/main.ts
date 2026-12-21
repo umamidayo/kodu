@@ -13,12 +13,12 @@ import { initExplorer, setRoot as setExplorerRoot, reveal } from "./explorer";
 import { initSearch, focusSearch } from "./search";
 import { initGit, refreshGit, gitState, commit, sync, checkoutBranch, generateMessage, focusCommitInput } from "./git";
 import { initTerminal, onPanelShown, newTerminal, killAllTerminals, shellProfiles } from "./terminal";
-import { initAgent, focusChat, newChat, onRootChanged, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI } from "./agent";
+import { initAgent, focusChat, newChat, onRootChanged, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI, queueProblemFix } from "./agent";
 import { initPreview, openPreview, reloadPreview, closePreview } from "./preview";
 import { openMarkdownPreview, isMarkdown } from "./mdPreview";
 import { shortName } from "./modelPicker";
 import { initAutocomplete, inlineEdit, autocompleteStatus } from "./aiEditor";
-import { showProblems } from "./problems";
+import { initProblemFixes, showProblems, type FixProblem } from "./problems";
 import { initMergeConflicts } from "./mergeConflicts";
 import { buildIndex, clearIndex, indexStatus, indexProgress, initIndexer } from "./indexer";
 import { initPresence } from "./presence";
@@ -99,10 +99,10 @@ function togglePanel(force?: boolean) {
   else ed.focusEditor();
 }
 
-function toggleChat(force?: boolean) {
+function toggleChat(force?: boolean, attachSelection = true) {
   layout.chatOpen = force ?? !layout.chatOpen;
   applyLayout();
-  if (layout.chatOpen) focusChat();
+  if (layout.chatOpen) focusChat(attachSelection);
   else ed.focusEditor();
 }
 
@@ -122,7 +122,11 @@ activity.append(
 
 const sbBranch = h("button", { class: "sb-item", title: "Checkout branch", onclick: () => checkoutBranch() });
 const sbSync = h("button", { class: "sb-item", title: "Synchronize changes", onclick: () => sync("sync") });
-const sbProblems = h("button", { class: "sb-item", title: "Problems in open files (click to review, Fix with AI)", onclick: () => showProblems() });
+const fixProblem: FixProblem = (text, ctx) => {
+  toggleChat(true, false);
+  queueProblemFix(text, ctx);
+};
+const sbProblems = h("button", { class: "sb-item", title: "Problems in open files (click to review, Fix with AI)", onclick: () => showProblems(fixProblem) });
 const sbPos = h("button", { class: "sb-item", title: "Go to line (Ctrl+G)", onclick: () => ed.runEditorAction("editor.action.gotoLine") });
 const sbIndent = h("button", { class: "sb-item", title: "Indentation (click to change or convert)", onclick: () => void pickIndentation().then(renderStatus) });
 const sbEol = h("button", { class: "sb-item", title: "Line endings (click to change)", onclick: () => void pickEol().then(renderStatus) });
@@ -176,7 +180,8 @@ function renderStatus() {
   sbAuto.replaceChildren(icon(st === "loading" ? "loading" : state.settings["ai.autocomplete"] ? "sparkle-filled" : "sparkle", st === "loading" ? "codicon-modifier-spin" : ""), state.settings["ai.autocomplete"] ? " Tab" : " Tab off");  sbAuto.title = `AI autocomplete ${state.settings["ai.autocomplete"] ? "on" : "off"} (${state.settings["ai.autocompleteModel"]}) — click to toggle${st === "error" ? "\nLast request failed" : ""}`;
   sbAuto.classList.toggle("warn", st === "error");
   sbModel.replaceChildren(icon("hubot"), ` ${shortName(currentChatModel())}`);
-  sbCost.replaceChildren(icon("credit-card"), ` ${formatCost(getSessionCost())}${credits ? ` · $${credits.balance.toFixed(2)} left` : ""}`);
+  sbCost.classList.toggle("hidden", !state.settings["ai.gatewayEnabled"]);
+  sbCost.replaceChildren(icon("credit-card"), ` Vercel ${formatCost(getSessionCost())}${credits ? ` · $${credits.balance.toFixed(2)} left` : ""}`);
   renderIndexStatus();
 }
 
@@ -274,6 +279,7 @@ async function setApiKey() {
   const key = await inputBox({ title: "Vercel AI Gateway API key (stored in %APPDATA%\\Kodu\\gateway.key)", password: true, placeholder: "vck_…" });
   if (!key) return;
   await setKey(key);
+  if (!state.settings["ai.gatewayEnabled"]) return toast("Key saved. Enable Vercel Gateway in Settings → AI to use it.");
   await loadModels();
   await refreshCredits(true);
 }
@@ -349,15 +355,15 @@ C("ai.sendChatToCLI", "AI: Send Chat to CLI…", sendChatToCLI);
 C("codex.new", "AI: New Codex Tab", () => openAgentSession("codex"));
 C("claude.new", "AI: New Claude Code Tab", () => openAgentSession("claude"), "Ctrl+Alt+C");
 C("gemini.new", "AI: New Gemini Tab", () => openAgentSession("gemini"));
-C("ai.providers", "AI: Set Up Provider Tabs…", () => showSettings("ai"));
+C("ai.providers", "AI: Providers & Settings…", () => showSettings("ai"));
 C("claude.continue", "Claude Code: Continue Last Session", () => openAgentSession("claude", ["--continue"]));
 C("claude.resume", "Claude Code: Resume a Session…", () => openAgentSession("claude", ["--resume"]));
 C("claude.addSelection", "Claude Code: Add File / Selection to Prompt", () => void addSelectionToClaude(), "Ctrl+Alt+K");
 C("ai.newChat", "AI: New Chat", () => { toggleChat(true); newChat(); }, "Ctrl+Shift+L");
 C("ai.model", "AI: Browse & Compare Models…", () => selectModel());
 C("ai.autocomplete", "AI: Toggle Autocomplete", toggleAutocomplete);
-C("ai.autocompleteModel", "AI: Set Autocomplete Model…", async () => { const m = await inputBox({ title: "Autocomplete model id", value: state.settings["ai.autocompleteModel"] }); if (m) await updateSetting("ai.autocompleteModel", m.trim()); });
-C("ai.editModel", "AI: Set Inline Edit / Commit Message Model…", async () => { const m = await inputBox({ title: "Model id for inline edits and commit messages", value: state.settings["ai.editModel"] }); if (m) await updateSetting("ai.editModel", m.trim()); });
+C("ai.autocompleteModel", "AI: Set Autocomplete Model…", () => showSettings("ai"));
+C("ai.editModel", "AI: Set Inline Edit / Commit Message Model…", () => showSettings("ai"));
 C("ai.acceptAll", "AI: Accept All Agent Changes", () => acceptAll());
 C("ai.rejectAll", "AI: Reject All Agent Changes", () => rejectAll());
 C("ai.autoApprove", "AI: Toggle Auto-Approve Agent Commands", async () => { await updateSetting("ai.autoApproveCommands", !state.settings["ai.autoApproveCommands"]); toast(`Agent commands ${state.settings["ai.autoApproveCommands"] ? "run without asking" : "require approval"}`); });
@@ -387,7 +393,9 @@ C("ai.allowlist", "AI: Manage Command Allowlist…", async () => {
 C("index.build", "Index: Build / Update Codebase Index", async () => {
   if (!state.root) return toast("Open a folder first.", "error");
   const st = await indexStatus();
-  if (st && !(await confirmBox(`Update the codebase index (${st.chunks} chunks, ${st.files} files) with ${state.settings["ai.indexModel"]}? Embedding costs a small amount.`, "Build", true))) return;
+  const model = state.settings["ai.indexModel"];
+  const billing = model.startsWith("ollama/") ? "Uses local Ollama." : "Vercel Gateway charges may apply.";
+  if (st && !(await confirmBox(`Update the codebase index (${st.chunks} chunks, ${st.files} files) with ${model}? ${billing}`, "Build", true))) return;
   void buildIndex().catch(() => {});
 });
 C("index.clear", "Index: Clear Codebase Index", async () => {
@@ -598,6 +606,7 @@ async function boot() {
   initGit(views.git);
   initTerminal(panel);
   initAgent(chat);
+  initProblemFixes(fixProblem);
   initAutocomplete();
   initPreview();
   initDnd();
@@ -647,10 +656,8 @@ async function boot() {
 
   // Network work after first paint.
   void (async () => {
-    if (!(await hasKey())) {
-      if (store.get("onboarded", false))
-        toast("No Vercel AI Gateway key found, so AI features are off.", "info", 8000, { label: "Set up", run: () => void showGetStarted() });
-      else await initOnboarding();
+    if (!state.settings["ai.gatewayEnabled"] || !(await hasKey())) {
+      await initOnboarding();
       return;
     }
     store.set("onboarded", true);

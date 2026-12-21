@@ -14,12 +14,12 @@ for (const [key, icon] of Object.entries(icons) as [keyof typeof icons, (typeof 
 
 interface Images { largeImage: string; largeText: string; smallImage: string; smallText: string }
 
-/** The file's language badge large with a small Kodu badge; just the Kodu icon when no file is shown. */
+/** Keep the ghost prominent. Show a language badge only when the filename is shared. */
 function images(file: string): Images {
   if (!file) return { largeImage: "kodu", largeText: "Kodu", smallImage: "", smallText: "" };
   const ext = file.includes(".") ? file.split(".").pop()!.toLowerCase() : "";
   const key = iconByExt.get(ext) ?? "file";
-  return { largeImage: key, largeText: `Editing ${icons[key].name}`, smallImage: "kodu", smallText: "Kodu" };
+  return { largeImage: "kodu", largeText: "Kodu", smallImage: key, smallText: `Editing ${icons[key].name}` };
 }
 
 let lastSent = "";
@@ -46,7 +46,7 @@ function push() {
   const clientId = state.settings["discord.clientId"].trim();
   if (!state.settings["discord.presence"] || !clientId || !state.root) return;
   const next = text();
-  const key = `${clientId}|${next.details}|${next.state}|${next.images.largeImage}`;
+  const key = `${clientId}|${next.details}|${next.state}|${next.images.largeImage}|${next.images.smallImage}`;
   if (key === lastSent) return;
   lastSent = key;
   invoke("presence_set", { clientId, ...next }).catch(() => {

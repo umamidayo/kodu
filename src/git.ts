@@ -412,7 +412,7 @@ export async function generateMessage() {
   msgInput.disabled = true;
   try {
     const text = await complete({
-      model: state.settings["ai.editModel"],
+      model: state.settings["ai.commitModel"],
       messages: [
         { role: "system", content: "You write git commit messages. Output only the commit message: a concise subject line (imperative mood, max ~72 chars), optionally followed by a blank line and a short body of bullet points for non-trivial changes. Match the style of the repository's recent commits if it is consistent. No markdown fences, no preamble." },
         { role: "user", content: `Recent commits:\n${recent}\n\nNew untracked files:\n${untracked.join("\n") || "(none)"}\n\nDiff:\n${diff.slice(0, 40000)}` },

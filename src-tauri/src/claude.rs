@@ -40,7 +40,7 @@ fn kill_tree(child: &mut Child) {
 
 /// Finds the real `claude` executable. The npm shim (`claude.cmd`) would route every argument
 /// through cmd.exe, so it is resolved to the package's own `bin/claude.exe` instead.
-fn find_claude(custom: &str) -> Option<PathBuf> {
+pub(crate) fn find_claude(custom: &str) -> Option<PathBuf> {
     if !custom.trim().is_empty() {
         let p = PathBuf::from(custom.trim());
         return p.is_file().then_some(p);
@@ -142,7 +142,13 @@ pub fn claude_run(app: AppHandle, id: String, custom: String, cwd: String, args:
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start Claude Code: {e}"))?;
+    run_cli(app, id, cmd, input)
+}
+
+/// Shared transport for one CLI request. Keep prompts off the process command line.
+pub(crate) fn run_cli(app: AppHandle, id: String, mut cmd: Command, input: String) -> Result<(), String> {
+    hidden(&mut cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start AI provider: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let mut stderr = child.stderr.take().ok_or("no stderr")?;
@@ -166,10 +172,11 @@ pub fn claude_run(app: AppHandle, id: String, custom: String, cwd: String, args:
             }
         }
         let _ = err_thread.join();
-        let code = RUNS.lock().unwrap().remove(&id).and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
+        let child = RUNS.lock().unwrap().remove(&id);
+        let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
         let mut stderr = err_buf.lock().unwrap().clone();
         if stderr.len() > 4000 {
-            stderr = stderr[stderr.len() - 4000..].to_string();
+            stderr = stderr[stderr.ceil_char_boundary(stderr.len() - 4000)..].to_string();
         }
         let _ = app.emit("claude-exit", ExitEvent { id, code, stderr });
     });

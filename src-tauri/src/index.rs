@@ -165,7 +165,8 @@ async fn build_async(app: &AppHandle, state: &State<'_, IndexState>, root: &str,
     }
     let mut store: Store = std::fs::read(&file)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
+        .filter(|store| store.model == model)
         .unwrap_or(Store { model: model.to_string(), dims: 0, chunks: Vec::new(), vectors: Vec::new(), manifest: HashMap::new() });
 
     // Classify files: unchanged (keep old chunks), changed, or removed.
@@ -225,8 +226,8 @@ async fn build_async(app: &AppHandle, state: &State<'_, IndexState>, root: &str,
         let inputs: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
         let (vecs, _) = crate::ai::embed_direct(model, inputs).await?;
         let dims = vecs.first().map(|v| v.len()).unwrap_or(0);
-        if dims == 0 {
-            return Err("The embeddings response was empty.".into());
+        if dims == 0 || vecs.len() != batch.len() || vecs.iter().any(|v| v.len() != dims) {
+            return Err("Missing or inconsistent embedding vectors.".into());
         }
         if store.dims == 0 {
             store.dims = dims;
@@ -274,7 +275,8 @@ pub async fn search(root: &str, query: &str, k: usize) -> Result<Vec<IndexHit>, 
         return Err("Index not built. Use search_files instead.".to_string());
     }
     let (qvecs, _) = crate::ai::embed_direct(&store.model, vec![query.to_string()]).await?;
-    let q = &qvecs[0];
+    let q = qvecs.first().filter(|v| v.len() == store.dims)
+        .ok_or("Embedding dimensions changed. Rebuild the index.")?;
     let dims = store.dims;
     let mut scored: Vec<(f32, usize)> = Vec::with_capacity(store.chunks.len());
     for (i, _) in store.chunks.iter().enumerate() {

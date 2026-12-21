@@ -1,14 +1,17 @@
 // Settings view: a real settings page with sections, plus a Usage tab for AI spend.
 // The raw settings.json stays available ("Open settings.json" link) for anything the UI doesn't cover.
-import { state, updateSetting, Settings } from "./state";
+import { state, updateSetting, updateSettings, Settings } from "./state";
+import { backend, choices, cliIds, defaultModel, features, providerName, preset, type Backend, type Feature, type Provider } from "./providers";
+import { runCommand } from "./palette";
 import { h, icon, iconButton, clear, debounce } from "./ui";
 import { openFile, openCustomTab } from "./editor";
-import { getCredits, getSessionCost, formatCost, allModelInfos, modelStats, ModelStats } from "./ai";
+import { getCredits, getSessionCost, formatCost, allModelStats, ModelStats } from "./ai";
 import { THEMES } from "./themes";
 import { claudeStatus, setPonytail, headroomStatus } from "./claudeCode";
 import { findAgent, openAgentSession, providers } from "./agentTabs";
 import { appVersion, checkForUpdates, showPatchNotes, REPO_URL } from "./updates";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { invoke } from "@tauri-apps/api/core";
 
 type Section = "usage" | "appearance" | "editor" | "terminal" | "ai" | "discord" | "about";
 
@@ -122,18 +125,46 @@ async function loadUsage(force = false) {
   } finally {
     loadingUsage = false;
   }
-  modelStatsCache = allModelInfos().map((m) => ({ id: m.id, s: modelStats(m.id)! })).filter((x) => x.s);
-  render(); // re-render with data
+  if (current === "usage") render();
+}
+
+function quotaControl(provider: Provider) {
+  const output = h("div", { class: "provider-quota muted small", role: "status" });
+  const { name, path } = providers[provider];
+  const check = h("button", { class: "btn small", onclick: async () => {
+    check.disabled = true;
+    output.textContent = "Checking…";
+    try {
+      if (provider === "claude") {
+        const login = await invoke<string>("provider_login", { provider, custom: state.settings[path] });
+        output.textContent = login + ". Run /usage in the Claude Code tab for limits and reset times.";
+        return;
+      }
+      type Window = {usedPercent: number; windowDurationMins: number | null; resetsAt: number | null};
+      const limits = await invoke<{text?: string; primary?: Window; secondary?: Window}>("provider_limits", { provider, custom: state.settings[path] });
+      output.textContent = limits.text || [limits.primary, limits.secondary].flatMap(w => {
+        if (!w || !Number.isFinite(w.usedPercent)) return [];
+        const period = w.windowDurationMins ? `${w.windowDurationMins / 60}h · ` : "";
+        const reset = w.resetsAt ? " · resets " + new Date(w.resetsAt * 1000).toLocaleString() : "";
+        return [period + Math.max(0, 100 - w.usedPercent) + "% remaining" + reset];
+      }).join("\n") || "No quota reported.";
+    } catch (error) { output.textContent = String(error); }
+    finally { check.disabled = false; }
+  } }, provider === "claude" ? "Check login" : "Check limits");
+  return h("div", null, row(name, check), output);
 }
 
 function renderUsage() {
   void loadUsage();
+  modelStatsCache = Object.entries(allModelStats()).map(([id, s]) => ({ id, s }));
   const session = getSessionCost();
   const body = [
+    h("div", { class: "settings-section-title" }, "Provider accounts"),
+    ...cliIds.map(quotaControl),
     h("div", { class: "usage-cards" },
-      card("This session", formatCost(session), "All AI requests since this window was opened"),
-      card("Total used (account)", credits ? formatCost(credits.used) : "…", "Lifetime spend through the Vercel AI Gateway"),
-      card("Remaining credit", credits ? formatCost(credits.balance) : "…", "Buy more at vercel.com/ai-gateway")),
+      card("Gateway this session", formatCost(session), "Excludes CLI and Ollama usage"),
+      card("Gateway account", credits ? formatCost(credits.used) : "—", "Lifetime Vercel spend"),
+      card("Gateway credit", credits ? formatCost(credits.balance) : "—", state.settings["ai.gatewayEnabled"] ? "Remaining balance" : "Gateway disabled")),
     h("div", { class: "settings-section-title" }, "Per-model usage", h("span", { class: "muted small" }, "measured from your own requests this install")),
   ];
   const table = h("div", { class: "usage-table" },
@@ -142,11 +173,11 @@ function renderUsage() {
   if (!modelStatsCache.length) table.append(h("div", { class: "muted small", style: "padding:8px 4px" }, "No usage recorded yet. Stats build up as you use the AI features."));
   for (const { id, s } of modelStatsCache.sort((a, b) => b.s.cost - a.s.cost)) {
     table.append(h("div", { class: "usage-row" },
-      h("span", { class: "usage-model", title: id }, id.split("/").pop() ?? id),
+      h("span", { class: "usage-model", title: id }, id),
       h("span", null, String(s.calls)),
       h("span", null, s.ttftMs ? `${(s.ttftMs / 1000).toFixed(1)}s` : "—"),
       h("span", null, s.tpsN ? s.tps.toFixed(0) : "—"),
-      h("span", null, formatCost(s.cost))));
+      h("span", null, backend(id) === "gateway" ? formatCost(s.cost) : "—")));
   }
   body.push(table);
   for (const el of body) bodyEl!.append(el);
@@ -208,36 +239,102 @@ function renderTerminal() {
   );
 }
 
+function featureControl(key: Feature, label: string, gateway: boolean) {
+  const id = state.settings[key];
+  const currentProvider = backend(id);
+  const options = choices(key, gateway).filter(p => !state.settings["ai.planOnly"] || p !== "gemini");
+  const selector = h("select", { class: "select", "aria-label": label + " provider" },
+    ...options.map(p => h("option", { value: p, selected: p === currentProvider },
+      p === "inherit" && key === "ai.subagentModel" ? "Parent chat" : providerName(p))));
+  if (!options.includes(currentProvider)) {
+    selector.append(h("option", { value: currentProvider, selected: true, disabled: true }, providerName(currentProvider) + " (off)"));
+  }
+  const model = h("input", { class: "field", "aria-label": label + " model", spellcheck: false });
+  const sync = () => {
+    const p = selector.value as Backend;
+    const raw = state.settings[key];
+    model.value = p === "gateway" ? raw : raw.slice(raw.indexOf("/") + 1);
+    model.disabled = p === "local" || p === "inherit" || !options.includes(p);
+    if (model.disabled) model.value = "";
+    model.placeholder = model.disabled ? "—" : "Model ID";
+    model.title = "Model ID. Use default for the CLI's configured model.";
+  };
+  selector.onchange = () => {
+    const p = selector.value as Backend;
+    void updateSetting(key, defaultModel(p, key === "ai.indexModel"));
+    sync();
+  };
+  model.onchange = () => {
+    const p = selector.value as Backend;
+    const raw = model.value.trim();
+    const id = p === "gateway" ? raw : p === "ollama" ? "ollama/" + raw :
+      p === "local" || p === "inherit" ? "" : providers[p].prefix + raw;
+    if (raw && backend(id) === p) void updateSetting(key, id);
+    sync();
+  };
+  sync();
+  return h("div", { class: "provider-route" }, h("span", null, label), selector, model);
+}
+
 function renderAI() {
+  const gateway = state.settings["ai.gatewayEnabled"];
+  const protectedLogin = state.settings["ai.planOnly"];
+  const protect = h("button", { class: `switch ${protectedLogin ? "on" : ""}`, role: "switch",
+    "aria-label": "Require plan login", "aria-checked": String(protectedLogin), onclick: async () => {
+      await updateSettings({ "ai.planOnly": !protectedLogin, "ai.gatewayEnabled": false });
+      credits = null;
+      usageLoaded = false;
+      render();
+    } }, h("span", { class: "knob" }));
+  const enable = h("button", { class: `switch ${gateway ? "on" : ""}`, role: "switch", "aria-checked": String(gateway),
+    "aria-label": "Enable Vercel Gateway", disabled: protectedLogin, onclick: async () => {
+      await updateSetting("ai.gatewayEnabled", !gateway);
+      credits = null;
+      usageLoaded = false;
+      render();
+    } }, h("span", { class: "knob" }));
+  const apply = async (p: Provider) => {
+    await updateSettings(preset(p));
+    render();
+  };
+  bodyEl!.append(
+    h("div", { class: "settings-section-title" }, "AI providers"),
+    row("Require plan login", protect, "Checks Codex and Claude logins for Kodu requests. Allows local Ollama. Blocks Vercel and unverified Gemini billing. Provider overages and interactive tabs remain under your control."),
+    row("Vercel AI Gateway", h("div", { class: "row-inline" },
+      gateway && h("button", { class: "btn small", onclick: () => runCommand("ai.key") }, "Set key…"), enable),
+      gateway ? "Pay per use. Only features assigned to Vercel use it." : "Off. Saved Vercel routes are blocked until enabled."),
+    h("div", { class: "muted small" }, "CLI requests use each tool’s active account. Check sign-in and billing in the CLI. Kodu never switches providers after an error."),
+    row("Quick setup", h("div", { class: "provider-controls" },
+      ...cliIds.map(id => h("button", { class: "btn small", disabled: protectedLogin && id === "gemini", onclick: () => void apply(id) }, providers[id].name))),
+      "Set chat, edits, Git and summaries together. Titles use the first message. Autocomplete and embeddings stay separate."),
+    h("div", { class: "provider-routes" },
+      h("div", { class: "provider-route muted small" }, h("span", null, "Feature"), h("span", null, "Provider"), h("span", null, "Model ID")),
+      ...features.map(([key, label]) => featureControl(key, label, gateway))),
+    h("div", { class: "muted small" }, "Use an installed Ollama model for local requests. Rebuild the index after changing embeddings. CLI autocomplete starts a process on each typing pause."),
+  );
   bodyEl!.append(
     h("div", { class: "settings-section-title" }, "Provider tabs"),
     h("div", { class: "muted small" }, "Open a folder, then launch a tab to sign in. Each provider manages its own account, tools and permissions. No Kodu gateway key is required."),
   );
-  for (const id of ["codex", "claude", "gemini"] as const) {
+  for (const id of cliIds) {
     const { name, setup } = providers[id];
     const status = h("span", { class: "muted small" }, "Checking…");
     const launch = h("button", { class: "btn small", onclick: () => void openAgentSession(id) }, "New tab");
     const controls = h("div", { class: "provider-controls" }, status,
       h("button", { class: "btn small", onclick: () => void openUrl(setup) }, "Setup guide"), launch);
-    const key = id === "claude" ? "claudeCode.path" : `${id}.path` as const;
+    const key = providers[id].path;
     const path = textInput(key, "Executable path", "Leave blank for automatic detection", "Automatic");
-    const check = async () => {
-      const cli = await (id === "claude" ? claudeStatus(true) : findAgent(id)).catch(() => null);
+    const check = async (force = false) => {
+      const cli = await (id === "claude" ? claudeStatus(force) : findAgent(id)).catch(() => null);
       status.textContent = cli?.path ? "Installed" : "Not found";
       status.title = cli?.path ?? "Install the CLI or specify its executable path";
     };
-    path.querySelector("input")!.addEventListener("blur", check);
+    path.querySelector("input")!.addEventListener("blur", () => void check(true));
     void check();
     bodyEl!.append(row(name, controls, id === "gemini" ? "Antigravity CLI or Gemini CLI" : undefined),
       h("details", null, h("summary", { class: "muted small" }, `${name} path`), path));
   }
   bodyEl!.append(
-    h("div", { class: "settings-section-title" }, "Models", h("span", { class: "muted small" }, "per task — or pick per chat in the model browser")),
-    textInput("ai.chatModel", "Agent / Ask model", "full model id, e.g. openai/gpt-5-mini"),
-    textInput("ai.planModel", "Plan model", "empty = Agent model"),
-    textInput("ai.editModel", "Inline edit & summaries", "Ctrl+K edits, commit messages, chat compaction"),
-    textInput("ai.autocompleteModel", "Autocomplete model"),
-    textInput("ai.subagentModel", "Sub-agent model", "empty = the current chat's model"),
     h("div", { class: "settings-section-title" }, "Agent behavior"),
     numInput("ai.maxSteps", "Step budget", "tool-call cycles before the budget auto-extends", 5, 200),
     numInput("ai.maxStepsCeiling", "Step ceiling", "hard cap the budget may extend to", 10, 1000),
@@ -257,8 +354,7 @@ function renderAI() {
       return row("Context reserve", pct, "% of the model's context window usable for history (30–95)");
     })(),
     h("div", { class: "settings-section-title" }, "Codebase index"),
-    toggle("ai.indexEnabled", "Auto-update index on file changes", "semantic search for the agent; embeddings cost tokens"),
-    textInput("ai.indexModel", "Embedding model"),
+    toggle("ai.indexEnabled", "Auto-update index on file changes", "Uses your selected embedding model"),
     h("div", { class: "settings-section-title" }, "Autocomplete"),
     toggle("ai.autocomplete", "Enable ghost-text suggestions"),
   );

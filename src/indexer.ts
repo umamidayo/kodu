@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { state, bus } from "./state";
+import { backend } from "./providers";
 import { toast, debounce } from "./ui";
 
 export interface IndexProgress {
@@ -86,10 +87,13 @@ export async function searchIndex(query: string, k = 8): Promise<{ path: string;
 
 // Re-index changed files when the feature is on (debounced; full rebuild keeps the logic simple).
 const reindex = debounce(() => {
+  if (backend(state.settings["ai.indexModel"]) === "gateway" && !state.settings["ai.gatewayEnabled"]) return;
   if (state.settings["ai.indexEnabled"] && state.root && !progress) void buildIndex(undefined, false).catch(() => {});
 }, 5000);
 
 export function initIndexer() {
   void ensureListener();
-  bus.on("fs-changed", reindex);
+  bus.on("fs-changed", change => {
+    if ((change as { paths: string[] })?.paths?.length && state.settings["ai.indexEnabled"]) reindex();
+  });
 }

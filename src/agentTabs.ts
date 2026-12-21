@@ -12,15 +12,11 @@ import { attachPty, ptyReady } from "./terminal";
 import { openCustomTab, setCustomTabTitle, setCustomTabTooltip, activeFile } from "./editor";
 import { claudeStatus, claudeEnv, mcpConfigFile, CODEBASE_HINT, type Report } from "./claudeCode";
 
-export const providers = {
-  codex: { name: "Codex", setup: "https://developers.openai.com/codex/cli/" },
-  claude: { name: "Claude Code", setup: "https://code.claude.com/docs/en/setup" },
-  gemini: { name: "Gemini", setup: "https://antigravity.google/docs/getting-started/?tab=cli" },
-};
-export type Provider = keyof typeof providers;
+import { providers, type Provider } from "./providers";
+export { providers, type Provider };
 export function findAgent(provider: Exclude<Provider, "claude">) {
   return invoke<{ path: string; args: string[] } | null>("agent_cli", {
-    provider, custom: state.settings[`${provider}.path`] ?? "",
+    provider, custom: state.settings[providers[provider].path] ?? "",
   });
 }
 

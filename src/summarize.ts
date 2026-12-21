@@ -81,13 +81,13 @@ export function getCachedSummary(msgs: SummableMsg[]): string | undefined {
 
 /** Summarizes old turns with the edit model (non-streaming). `prev` folds an existing summary into a rolling one. */
 export async function summarizeMessages(msgs: SummableMsg[], prev = ""): Promise<string | null> {
-  const key = prev + "|" + cacheKey(msgs);
+  const key = state.settings["ai.summaryModel"] + "|" + prev + "|" + cacheKey(msgs);
   const hit = cache.get(key);
   if (hit) return hit;
   const text = msgs.map((m) => (m.content ?? "")).join("\n");
   if (!text.trim() && !prev) return null;
   const out = await complete({
-    model: state.settings["ai.editModel"],
+    model: state.settings["ai.summaryModel"],
     max_tokens: 2_000,
     messages: [{ role: "user", content: prev + summaryPrompt(msgs) }],
   });

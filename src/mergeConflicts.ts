@@ -4,7 +4,6 @@
 import { monaco, editor, activeFile, openDiff } from "./editor";
 import { state, bus } from "./state";
 import { complete } from "./ai";
-import { modelFor } from "./modelPicker";
 import { git as runGit, relative } from "./api";
 import { h, icon, toast, debounce } from "./ui";
 
@@ -156,7 +155,7 @@ ${contextBlock(model, conflicts[0])}
 ${blocks}`;
   toast("Asking the model to resolve…");
   try {
-    const out = await complete({ model: modelFor("edit"), messages: [{ role: "user", content: prompt }], max_tokens: 2000 });
+    const out = await complete({ model: state.settings["ai.mergeModel"], messages: [{ role: "user", content: prompt }], max_tokens: 2000 });
     const text = out.trim();
     if (!text) return toast("The model returned nothing.", "error");
     if (multi) {

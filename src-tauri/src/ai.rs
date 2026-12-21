@@ -25,7 +25,22 @@ fn key_file() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("Kodu").join("gateway.key"))
 }
 
+// Also used by the separate index MCP process. Fail closed on missing/invalid settings.
+fn settings() -> Value {
+    dirs::config_dir().and_then(|d| std::fs::read_to_string(d.join("Kodu/settings.json")).ok())
+        .and_then(|raw| serde_json::from_str(&raw.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")).ok())
+        .unwrap_or(Value::Null)
+}
+
 fn api_key() -> Result<String, String> {
+    let settings = settings();
+    if settings["ai.gatewayEnabled"] != true || settings["ai.planOnly"] == true {
+        return Err("Vercel AI Gateway is off. Choose another provider in Settings → AI.".into());
+    }
+    stored_key()
+}
+
+fn stored_key() -> Result<String, String> {
     if let Some(k) = key_file().and_then(|f| std::fs::read_to_string(f).ok()) {
         if !k.trim().is_empty() {
             return Ok(k.trim().to_string());
@@ -72,7 +87,7 @@ async fn error_text(resp: reqwest::Response) -> String {
 
 #[tauri::command]
 pub fn ai_key_status() -> bool {
-    api_key().is_ok()
+    stored_key().is_ok()
 }
 
 #[tauri::command]
@@ -211,8 +226,40 @@ pub async fn ai_embed(state: State<'_, AiState>, model: String, inputs: Vec<Stri
     Ok((vectors, v.get("usage").cloned()))
 }
 
-/// Internal helper for the codebase index (not a command).
+async fn ollama(endpoint: &str, body: Value) -> Result<Value, String> {
+    let model = body["model"].as_str().unwrap_or_default();
+    if model.is_empty() || model.ends_with(":cloud") || model.ends_with("-cloud") {
+        return Err("Choose an installed local Ollama model.".into());
+    }
+    let res = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(180)).build().map_err(|e| e.to_string())?
+        .post(format!("http://127.0.0.1:11434/api/{endpoint}")).json(&body)
+        .send().await.map_err(|e| format!("Cannot reach local Ollama. Is it running? {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("Ollama: {}", error_text(res).await));
+    }
+    res.json().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ollama_chat(model: String, messages: Value, limit: Option<u32>) -> Result<Value, String> {
+    let mut body = serde_json::json!({"model":model,"messages":messages,"stream":false});
+    if let Some(n) = limit {
+        body["options"] = serde_json::json!({"num_predict":n});
+    }
+    ollama("chat", body).await
+}
+
+/// Internal helper for the codebase index (also called by Claude's MCP bridge).
 pub async fn embed_direct(model: &str, inputs: Vec<String>) -> Result<(Vec<Vec<f32>>, Option<Value>), String> {
+    if settings()["ai.indexModel"] != model {
+        return Err("Embedding provider changed. Rebuild the codebase index before searching.".into());
+    }
+    if let Some(local) = model.strip_prefix("ollama/") {
+        let mut v = ollama("embed", serde_json::json!({"model":local,"input":inputs})).await?;
+        let vectors = serde_json::from_value(v["embeddings"].take()).map_err(|e| e.to_string())?;
+        return Ok((vectors, None));
+    }
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{GATEWAY}/embeddings"))

@@ -15,6 +15,7 @@ import { state, updateSetting } from "./state";
 import { fs, relative, join } from "./api";
 import { toast } from "./ui";
 import type { ChatMessage, ToolCall } from "./ai";
+import { checkLogin } from "./providerRequests";
 
 export const CLAUDE_PREFIX = "claude-code/";
 export const CLAUDE_MODELS: { id: string; name: string }[] = [
@@ -34,15 +35,10 @@ let statusCache: Promise<ClaudeStatus> | null = null;
 export function claudeStatus(force = false): Promise<ClaudeStatus> {
   if (!statusCache || force) {
     statusCache = invoke<ClaudeStatus>("claude_status", { custom: state.settings["claudeCode.path"] ?? "" })
-      .catch(() => ({ path: null, version: null }))
-      .then((s) => { installed = !!s.path; return s; });
+      .catch(() => ({ path: null, version: null }));
   }
   return statusCache;
 }
-
-let installed = false;
-/** Synchronous best guess (the dropdown lists Claude Code models only when the CLI exists). */
-export const claudeInstalled = () => installed;
 
 const cli = (args: string[]) => invoke<string>("claude_cli", { custom: state.settings["claudeCode.path"] ?? "", args });
 
@@ -259,6 +255,8 @@ const resultText = (c: unknown): string =>
 
 /** Runs one user turn through Claude Code, appending assistant/tool messages to `t.msgs`. */
 export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
+  await checkLogin("claude");
+  if (t.signal.aborted) return;
   ensureHookListener();
   const id = crypto.randomUUID();
   const [{ settings, mcp }, env] = await Promise.all([configFiles(t.root), claudeEnv()]);
@@ -266,7 +264,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
   const sys = mcp ? `${APPEND_PROMPT} ${CODEBASE_HINT}` : APPEND_PROMPT;
   const args = [
     "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-    "--model", alias,
+    ...(alias === "default" ? [] : ["--model", alias]),
     "--permission-mode", t.mode === "plan" ? "plan" : "default",
     "--settings", settings,
     "--append-system-prompt", sys,
@@ -401,7 +399,6 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
             output: u.output_tokens ?? 0, cached: u.cache_read_input_tokens,
           };
         }
-        if (last) last.cost = (last.cost ?? 0) + (Number(e.total_cost_usd) || 0);
         if (e.is_error && e.subtype !== "success") {
           const target = last ?? newAssistant();
           target.error = String(e.result || e.subtype || "Claude Code failed");

@@ -1,7 +1,9 @@
 // Model browser: compare price, speed, context and capabilities, check access, pick per use, star favorites.
 import { state, updateSetting, Settings } from "./state";
 import { h, icon, iconButton, clear, toast, fuzzyScore } from "./ui";
-import { isClaudeModel, claudeModelName } from "./claudeCode";
+import { isClaudeModel, claudeModelName, CLAUDE_MODELS } from "./claudeCode";
+import { backend, cliIds, defaultModel, modelLabel, features } from "./providers";
+import { pick } from "./palette";
 import { loadModels, allModelInfos, modelInfo, modelStats, modelAccess, checkAccess, ModelInfo, Access, formatCost } from "./ai";
 
 export type ModelTarget = "agent" | "plan" | "ask" | "autocomplete" | "edit" | "index";
@@ -11,7 +13,7 @@ const TARGETS: { id: ModelTarget; label: string; hint: string }[] = [
   { id: "plan", label: "Plan", hint: "Drafting plans" },
   { id: "ask", label: "Ask", hint: "Questions about your code" },
   { id: "autocomplete", label: "Autocomplete", hint: "Gray inline suggestions while you type" },
-  { id: "edit", label: "Inline edit & commits", hint: "Ctrl+K edits, commit messages and chat summaries" },
+  { id: "edit", label: "Inline edit", hint: "Ctrl+K edits" },
   { id: "index", label: "Index", hint: "Codebase embeddings for semantic search" },
 ];
 
@@ -45,7 +47,17 @@ export async function toggleFavorite(id: string) {
 
 export function shortName(id: string) {
   if (isClaudeModel(id)) return claudeModelName(id);
-  return modelInfo(id)?.name ?? id.split("/").pop() ?? id;
+  if (backend(id) !== "gateway") return modelLabel(id);
+  return "Vercel · " + (modelInfo(id)?.name ?? id.split("/").pop() ?? id);
+}
+
+export function chatModels() {
+  const saved = features.filter(([key]) => key !== "ai.indexModel" && key !== "ai.titleModel")
+    .map(([key]) => state.settings[key]).filter(Boolean);
+  return [...new Set([...cliIds.map(p => defaultModel(p)), ...CLAUDE_MODELS.map(m => m.id),
+    ...saved, defaultModel("ollama"), ...state.settings["ai.models"]])]
+    .filter(m => (state.settings["ai.gatewayEnabled"] || backend(m) !== "gateway") &&
+      (!state.settings["ai.planOnly"] || backend(m) !== "gemini"));
 }
 
 // Typical token usage per request, used for "cost per use" estimates.
@@ -91,6 +103,18 @@ function accessBadge(a: Access | undefined) {
 }
 
 export async function showModelPicker(initial: ModelTarget = "agent", onChange?: () => void) {
+  if (["agent", "ask", "plan"].includes(initial)) {
+    const items = chatModels().map(id => ({ id, label: shortName(id), icon: "hubot" }));
+    if (state.settings["ai.gatewayEnabled"]) items.push({ id: "__gateway", label: "Browse Vercel Gateway models…", icon: "cloud" });
+    const chosen = await pick(items, { placeholder: "Choose a provider and model for " + initial });
+    if (!chosen) return;
+    if (chosen.id !== "__gateway") {
+      await setModelFor(initial, chosen.id);
+      onChange?.();
+      return;
+    }
+  }
+  if (!state.settings["ai.gatewayEnabled"]) return toast("Vercel Gateway is off. Choose a provider in Settings → AI.");
   let target = initial;
   let query = "";
   let sort: "recommended" | "cheapest" | "newest" | "context" | "fastest" = "recommended";
@@ -353,7 +377,6 @@ export async function showModelPicker(initial: ModelTarget = "agent", onChange?:
     await setModelFor(t, id);
     if (!isFavorite(id)) await toggleFavorite(id);
     toast(`${TARGETS.find((x) => x.id === t)!.label} now uses ${shortName(id)}`, "success", 2000);
-    if (modelAccess(id) === undefined) void checkAccess(id).then((r) => { if (r !== "ok") toast(`Heads up: ${shortName(id)} ${r === "restricted" ? "needs paid Vercel credits" : "isn't available right now"}.`, "error"); });
     if (stayOpen) { renderTargets(); renderList(); return; }
     close();
   }
@@ -367,13 +390,4 @@ export async function showModelPicker(initial: ModelTarget = "agent", onChange?:
   }
   renderAll();
 
-  // Check favorites we haven't checked yet so their access badges are filled in.
-  // (In parallel: some models take several seconds to answer even a tiny request.)
-  for (const id of favs().filter((f) => modelAccess(f) === undefined).slice(0, 12)) {
-    void checkAccess(id).then(() => {
-      if (!document.body.contains(overlay)) return;
-      renderList();
-      if (id === selected) renderDetail();
-    });
-  }
 }

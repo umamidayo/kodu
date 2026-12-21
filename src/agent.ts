@@ -5,7 +5,8 @@ import { fs, search as searchFiles, runShell, shellExec, shellReset, jobStart, j
 import { loadMcpServers, loadHooks, loadSkills, loadSlashCommands, expandCommand, runHooks, Skill, SlashCommand, HookConfig, McpServerConfig } from "./agentConfig";
 import { h, icon, iconButton, clear, toast, copyError, escapeHtml, fuzzyScore, confirmBox } from "./ui";
 import { streamChat, ChatMessage, ToolCall, Usage, noteUsage, formatCost, modelInfo, loadModels, recordModelStats, setModelAccess, accessFromError, complete } from "./ai";
-import { modelFor, setModelFor, showModelPicker, shortName } from "./modelPicker";
+import { modelFor, setModelFor, showModelPicker, shortName, chatModels } from "./modelPicker";
+import { backend } from "./providers";
 import { openPreview, reloadPreview, previewInfo, formatPreviewLogs } from "./preview";
 import { invoke } from "@tauri-apps/api/core";
 import { activeFile, getFileContent, setFileContent, openFile, openDiff, closeDiff, handlePathMoved, editor, monaco, openCustomTab, setCustomTabTitle } from "./editor";
@@ -19,7 +20,7 @@ import { Ctx, attachmentForPath, attachmentsFromPaste, contextText, chipLabel, c
 import { reveal } from "./explorer";
 import { contextBudget, summarizableLimit, summarizeMessages, tokensSaved, contextUsage } from "./summarize";
 import { getProblems, fileProblems, formatProblems, openProblems } from "./problems";
-import { isClaudeModel, claudeInstalled, claudeStatus, CLAUDE_MODELS, runClaudeTurn, historyText } from "./claudeCode";
+import { isClaudeModel, runClaudeTurn, historyText } from "./claudeCode";
 import { contentHash, loadCheckpoints, saveCheckpoints, deleteCheckpoints, planRestore, ChatCheckpoints } from "./checkpoints";
 
 // ---------------- Checkpoints ----------------
@@ -84,6 +85,7 @@ interface Queued {
   id: string;
   text: string;
   ctx: Ctx[];
+  fixProblem?: boolean;
   /** Path that was the active file when queued (rendered as a <current_file> reference). */
   currentRef?: string;
 }
@@ -877,7 +879,7 @@ async function send() {
   if (!chat.title) {
     // Placeholder until the first run finishes; then a proper title is generated (see maybeGenerateTitle).
     chat.title = text.slice(0, 60);
-    titlePending = true;
+    titlePending.add(chat);
   }
   inputEl.value = "";
   autosize();
@@ -888,6 +890,18 @@ async function send() {
 }
 
 // ---------------- Message queue ----------------
+
+/** Keep composer drafts and attachments separate from editor-initiated fixes. */
+export function queueProblemFix(text: string, ctx: Ctx[]) {
+  if (!state.root) return toast("Open a folder first so the agent can work in it.", "error");
+  const busy = running() || queuePaused(chat);
+  (chat.queue ??= []).push({ id: crypto.randomUUID(), text, ctx, fixProblem: true });
+  if (busy) {
+    saveChats();
+    renderQueue();
+    toast("Fix queued in AI chat.");
+  } else void runQueued(chat);
+}
 
 /** Sends immediately even while the agent is running: appends to the queue (Cursor-style). */
 function enqueue(text: string) {
@@ -951,8 +965,9 @@ async function sendQueued(c: Chat, item: Queued) {
     if (att.kind === "image" && att.dataUrl) images.push(att.dataUrl);
   }
   c.messages.push({ id: crypto.randomUUID(), role: "user", content, display: item.text, ctx: atts, images: images.length ? images : undefined });
-  if (!c.title) { c.title = item.text.slice(0, 60); titlePending = true; }
+  if (!c.title) { c.title = item.text.slice(0, 60); titlePending.add(c); }
   if (chat !== c) switchChat(c); // make it visible before its run starts
+  if (item.fixProblem && mode !== "agent") setMode("agent");
   await ensureCheckpoints();
   if (chat === owner) await runAgent();
 }
@@ -1131,9 +1146,9 @@ async function runAgent(modelOverride?: string) {
     await hashTouchedFiles(c);
     saveChats();
     render();
-    bus.emit("ai-cost");
+    if (backend(model) === "gateway") bus.emit("ai-cost");
   }
-  await maybeGenerateTitle(c);
+  if (!signal.aborted) void maybeGenerateTitle(c);
   // The queue waits for the turn to end, then runs the next message (paused while one is being edited).
   // After a manual Stop the queue stays put — the user decides when to continue.
   if (!queuePaused(c) && !signal.aborted) void runQueued(c);
@@ -1158,6 +1173,7 @@ async function runClaudeChat(c: Chat, model: string, signal: AbortSignal) {
       approveCommand, approveTool, track,
       onSession: (id) => { c.claudeSession = id; },
     });
+    recordModelStats(model, {});
   } catch (err) {
     c.messages.push({ role: "assistant", content: "", error: String((err as Error).message ?? err) });
   }
@@ -1178,16 +1194,15 @@ async function approveTool(callId: string): Promise<boolean> {
 }
 
 /** After the first run of a chat, replaces the placeholder title with a short generated one. */
-let titlePending = false;
+const titlePending = new WeakSet<Chat>();
 async function maybeGenerateTitle(c: Chat) {
-  if (!titlePending || runs.size || !state.root) return;
-  titlePending = false;
+  if (!titlePending.delete(c) || !state.root || state.settings["ai.titleModel"] === "local/title") return;
   const first = c.messages.find((m) => m.role === "user");
   const answer = [...c.messages].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
   if (!first || !answer) return;
   try {
     const out = await complete({
-      model: state.settings["ai.editModel"],
+      model: state.settings["ai.titleModel"],
       max_tokens: 24,
       messages: [
         { role: "system", content: "Write a 2-5 word title for this coding-conversation exchange. Use the language of the request. Output only the title: no quotes, no trailing period. Focus on the task (e.g. \"Fix auth redirect loop\", \"Add dark mode toggle\", \"Refactor API client\")." },
@@ -1195,7 +1210,7 @@ async function maybeGenerateTitle(c: Chat) {
       ],
     });
     const title = out.trim().replace(/^["'#\s]+|["'.\s]+$/g, "").slice(0, 60);
-    if (title) {
+    if (title && chats.includes(c)) {
       c.title = title;
       saveChats();
       render();
@@ -1332,7 +1347,9 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
         const u = usage as Usage;
         assistant.tokens = { input: u.prompt_tokens ?? 0, output: u.completion_tokens ?? 0, cached: u.prompt_tokens_details?.cached_tokens };
       }
-      if (usage && tFirst) {
+      if (!assistant.error && backend(model) !== "gateway") {
+        recordModelStats(model, {});
+      } else if (usage && tFirst) {
         const u = usage as Usage;
         recordModelStats(model, { ttftMs: tFirst - t0, outTokens: u.completion_tokens, genMs: performance.now() - tFirst, cost: assistant.cost });
         setModelAccess(model, "ok");
@@ -1425,7 +1442,7 @@ Finish with a complete, self-contained final answer — the parent sees only tha
 
 /** Runs one sub-agent to completion; returns its final answer (and cost) for the parent's tool result. */
 async function runSubagent(call: ToolCall, kind: "explore" | "general", task: string, description: string, parentAssistant: UIMsg): Promise<string> {
-  const model = state.settings["ai.subagentModel"] || modelFor(mode);
+  const model = state.settings["ai.subagentModel"] || parentAssistant.replyModel || modelFor(mode);
   const msgs: UIMsg[] = [{ role: "user", content: task }];
   parentAssistant.subs ??= {};
   parentAssistant.subs[call.id] = msgs;
@@ -2415,7 +2432,10 @@ function planCard(t: ToolCall, _a: any, done: boolean) {
 // The model used when building a plan ("" = the Agent-mode model).
 const buildModelKey = () => `chat:buildModel:${state.root ? k(state.root) : "_"}`;
 function buildModel(): string {
-  return store.get<string>(buildModelKey(), "") || modelFor("agent");
+  const saved = store.get<string>(buildModelKey(), "");
+  if (backend(saved) === "gateway" && !state.settings["ai.gatewayEnabled"] ||
+      backend(saved) === "gemini" && state.settings["ai.planOnly"]) return modelFor("agent");
+  return saved || modelFor("agent");
 }
 function setBuildModel(id: string) {
   store.set(buildModelKey(), id === modelFor("agent") ? "" : id);
@@ -2425,7 +2445,7 @@ function setBuildModel(id: string) {
 function buildModelSel(): HTMLSelectElement {
   const current = buildModel();
   const sel = h("select", { class: "select build-model", title: "Model used to build this plan", disabled: !!running() });
-  const models = [...new Set([modelFor("agent"), current, ...state.settings["ai.models"], ...(claudeInstalled() ? CLAUDE_MODELS.map((m) => m.id) : [])])];
+  const models = [...new Set([modelFor("agent"), current, ...chatModels()])];
   for (const m of models) {
     const info = modelInfo(m);
     sel.append(h("option", { value: m, selected: m === current }, shortName(m) + (info && !info.tags.includes("tool-use") ? " ⚠" : "")));
@@ -2815,15 +2835,15 @@ function renderModelOptions() {
   updateCtxMeter();
   clear(modelSel);
   const current = modelFor(mode);
-  const models = [...new Set([current, ...state.settings["ai.models"], ...(claudeInstalled() ? CLAUDE_MODELS.map((m) => m.id) : [])])];
+  const models = [...new Set([current, ...chatModels()])];
   for (const m of models) modelSel.append(h("option", { value: m, selected: m === current }, shortName(m)));
-  modelSel.append(h("option", { value: "__more" }, "Browse all models…"));
+  modelSel.append(h("option", { value: "__more" }, "Choose provider or model…"));
   const info = modelInfo(current);
-  if (!info && !namesRequested && !isClaudeModel(current)) {
+  if (!info && !namesRequested && backend(current) === "gateway" && state.settings["ai.gatewayEnabled"]) {
     namesRequested = true; // show proper names once the model list has loaded
     void loadModels().then(renderModelOptions);
   }
-  modelSel.title =info ? `${info.name} (${current})\nUsed for ${mode} mode. Each mode remembers its own model.` : current;
+  modelSel.title = info ? `${info.name} (${current})\nUsed for ${mode} mode. Each mode remembers its own model.` : current;
 }
 
 /** Opens the model browser for the current chat mode. */
@@ -3076,7 +3096,6 @@ export function initAgent(host: HTMLElement) {
   initMentions(inputEl, composerEl, (a) => addAttachments([a]));
   initSlashCommands(inputEl, composerEl, slashItems);
   renderModelOptions();
-  void claudeStatus().then(() => renderModelOptions()); // adds Claude Code models once the CLI is found
   bus.on("settings", renderModelOptions);
   bus.on("active-editor", () => renderChips());
   bus.on("selection", () => renderChips());
@@ -3150,11 +3169,11 @@ export function sendChatToCLI() {
 }
 
 /** Ctrl+L: open the chat and focus it, attaching the editor selection if there is one. */
-export function focusChat() {
+export function focusChat(attachSelection = true) {
   closeHistory();
   rootEl.classList.remove('chat-minimized');
   const af = activeFile();
-  if (af?.selection && !af.selection.isEmpty()) {
+  if (attachSelection && af?.selection && !af.selection.isEmpty()) {
     const sel = af.selection;
     const text = af.model.getValueInRange(sel);
     if (!chips.some(c => c.kind === "selection" && k(c.path) === k(af.path) &&

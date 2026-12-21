@@ -4,7 +4,8 @@
 // (stored in %APPDATA%\Kodu\gateway.key, never in a project or repo).
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { state, store, bus, updateSetting, Settings } from "./state";
+import { state, store, bus, updateSetting, updateSettings, Settings } from "./state";
+import { cliIds, preset, providers } from "./providers";
 import { h, icon, clear } from "./ui";
 import { openCustomTab, closeCustomTab } from "./editor";
 import { hasKey, setKey, getCredits, loadModels, formatCost, modelInfo } from "./ai";
@@ -77,15 +78,15 @@ function howItWorks() {
     h("div", { class: `ob-flow-node ${accent ? "accent" : ""}` }, icon(ic), h("div", null, h("div", { class: "ob-flow-label" }, label), h("div", { class: "muted small" }, sub)));
   const arrow = () => h("div", { class: "ob-flow-arrow" }, icon("arrow-right"));
   return page("How it works", "Where the AI comes from",
-    "Kodu doesn't include its own AI. It connects to AI models through the Vercel AI Gateway, using your own account. Here's what that means:",
+    "Use your signed-in coding tools, a local Ollama model or the optional Vercel Gateway. Choose a provider for each feature in Settings → AI.",
     h("div", { class: "ob-flow" },
       node("account", "You", "type a request"), arrow(),
       node("code", "Kodu", "adds your code as context", true), arrow(),
-      node("cloud", "AI Gateway", "your Vercel account"), arrow(),
+      node("cloud", "Provider", "your account or PC"), arrow(),
       node("hubot", "AI models", "GPT, Claude, Gemini…")),
     h("div", { class: "ob-qas" },
       qa("key", "What's an API key?", ["A secret password that lets Kodu use AI on your account. Treat it like a password: never paste it into code, chats, screenshots or GitHub."]),
-      qa("credit-card", "What does it cost?", ["You pay per use instead of a subscription, often less than a cent per message. Vercel includes free credits to get started, and you can top up whenever you like."]),
+      qa("credit-card", "What does it cost?", ["CLI requests use the account configured in that tool. Check your plan and API billing. Vercel charges per use when enabled."]),
       qa("hubot", "What's a model?", ["The AI \"brain\" that answers. Some are fast and cheap, others smarter but pricier. You'll pick one in two steps."])));
 }
 
@@ -103,14 +104,18 @@ function connect() {
   };
   const connectBtn = h("button", { class: "btn primary" }, "Connect");
   const doConnect = async () => {
+    if (state.settings["ai.planOnly"]) return showStatus("error", "Plan login protection is enabled in Settings → AI.");
     const k = input.value.trim();
     if (!k) return showStatus("error", "Paste your key first.");
     connectBtn.disabled = true;
     showStatus("busy", "Checking your key with Vercel…");
     await setKey(k);
+    const wasEnabled = state.settings["ai.gatewayEnabled"];
+    await updateSetting("ai.gatewayEnabled", true);
     store.set("dev:simulateNoKey", false); // a saved key ends a simulated first run
     const credits = await getCredits();
     connectBtn.disabled = false;
+    if (!credits && !wasEnabled) await updateSetting("ai.gatewayEnabled", false);
     if (credits) {
       keyOk = true;
       balance = credits.balance;
@@ -134,8 +139,8 @@ function connect() {
       h("div", { class: "muted" }, balance !== null ? `Credit balance: ${formatCost(balance)}` : "Your AI key is set up."),
       h("div", { class: "small" }, link("Use a different key", () => { keyOk = false; render(); }))));
 
-  return page("Step 1 · AI key", "Connect your AI account",
-    "This is the only must-do step. Without a key, the AI features stay off, but the editor still works.",
+  return page("Optional · Vercel", "Connect Vercel AI Gateway",
+    "Skip this step for Codex, Claude Code, Gemini or Ollama. Connecting enables the pay-per-use Gateway.",
     keyOk ? connected : h("div", { class: "ob-howto" },
       h("ol", { class: "ob-list" },
         h("li", null, h("b", null, "Open the Vercel AI Gateway"), " and sign in or create a free account. ",
@@ -157,6 +162,16 @@ const PRESETS: Preset[] = [
 ];
 
 function models() {
+  if (!state.settings["ai.gatewayEnabled"]) {
+    return page("AI provider", "Choose your coding tool",
+      "Install the CLI and sign in through AI → New CLI Tab. Change individual features or select Ollama in Settings → AI.",
+      h("div", { class: "ob-choices" }, ...cliIds.map(id =>
+        h("button", { disabled: state.settings["ai.planOnly"] && id === "gemini",
+          class: "ob-choice" + (state.settings["ai.chatModel"] === preset(id)["ai.chatModel"] ? " selected" : ""),
+          onclick: async () => { await updateSettings(preset(id)); render(); } },
+          h("div", { class: "ob-choice-title" }, providers[id].name),
+          h("div", { class: "ob-choice-text" }, "Use for chat, edits, summaries and Git")))));
+  }
   const current = PRESETS.find((p) => state.settings["ai.chatModel"] === p.chat)?.id ?? "custom";
   const cost = (id: string) => {
     const m = modelInfo(id);
@@ -164,11 +179,9 @@ function models() {
   };
   const cards = h("div", { class: "ob-choices" }, ...PRESETS.map((p) =>
     h("button", { class: `ob-choice ${current === p.id ? "selected" : ""}`, onclick: async () => {
-      await updateSetting("ai.chatModel", p.chat);
-      await updateSetting("ai.planModel", "");
-      await updateSetting("ai.askModel", "");
-      await updateSetting("ai.autocompleteModel", p.autocomplete);
-      await updateSetting("ai.editModel", p.edit);
+      await updateSettings({ "ai.chatModel": p.chat, "ai.planModel": "", "ai.askModel": "",
+        "ai.autocompleteModel": p.autocomplete, "ai.editModel": p.edit,
+        "ai.commitModel": p.edit, "ai.summaryModel": p.edit, "ai.mergeModel": p.edit });
       render();
     } },
       h("div", { class: "ob-choice-head" }, h("span", { class: "ob-choice-title" }, p.title), h("span", { class: "ob-badge" }, p.badge),
@@ -327,7 +340,7 @@ function finish() {
 
 /** Opens the setup wizard (also "Help: Get Started" in the palette). Resumes where it was left. */
 export async function showGetStarted() {
-  keyOk = await hasKey();
+  keyOk = state.settings["ai.gatewayEnabled"] && await hasKey();
   if (keyOk) void getCredits().then((c) => { balance = c?.balance ?? null; if (STEPS[index].id === "key") render(); });
   if (!host) {
     host = h("div", { class: "gs-tab" });

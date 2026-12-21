@@ -2,6 +2,22 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.5.0] - 2026-12-21
+
+### Choose your AI provider
+- Open AI → Providers & Settings to choose models for chat, inline edits, commit messages, conflict resolution, summaries and more. Connect Codex, Claude Code or Gemini through their CLIs, use Ollama, or enable Vercel AI Gateway.
+- Existing Gateway users keep their saved routes. New installations start with Gateway off. Kodu won't switch providers after a failed request.
+- Check available account usage in Settings → Usage & Cost. Require plan login checks Codex and Claude sign-in and blocks Gateway and Gemini requests from Kodu. Provider overages and independent CLI tabs still follow your account settings.
+- Open AI → New CLI Tab to choose a provider. Use Send Chat to CLI to review and continue a conversation in that provider's terminal.
+
+### Editor and review
+- Hover over an error or warning and choose Fix with AI to send the diagnostic, location and nearby code to Agent chat. Your draft stays intact.
+- See unstaged changes beside line numbers and in the minimap. Green marks additions and edits. Red marks deletions.
+- Diffs open inline by default. Use the toolbar to switch to side-by-side review.
+
+### New look
+- Meet Kodu's new ghost icon in Windows and throughout the editor. Discord Rich Presence now uses the Kodu image with a smaller language badge. If you manage a Discord application, replace its kodu art asset to show the new ghost.
+
 ## [0.4.0] - 2026-12-21
 
 ### AI provider tabs

@@ -43,6 +43,11 @@
   background: color-mix(in srgb, var(--git-u) 17%, transparent);
 }
 .monaco-editor .review-line-marker { border-left: 3px solid var(--git-u); }
+.monaco-editor :is(.review-delete-start,.review-delete-end)::before {
+  content: ""; position: absolute; left: 0; top: 0; width: 6px; height: 8px;
+  background: var(--git-c); clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+.monaco-editor .review-delete-end::before { top: auto; bottom: 0; }
 .monaco-editor .review-gap-before { box-shadow: inset 0 2px var(--git-c); }
 .monaco-editor .review-gap-after { box-shadow: inset 0 -2px var(--git-c); }
 
