@@ -6,6 +6,7 @@ import { openFile, openCustomTab } from "./editor";
 import { getCredits, getSessionCost, formatCost, allModelInfos, modelStats, ModelStats } from "./ai";
 import { THEMES } from "./themes";
 import { claudeStatus, setPonytail, headroomStatus } from "./claudeCode";
+import { findAgent, openAgentSession, providers } from "./agentTabs";
 import { appVersion, checkForUpdates, showPatchNotes, REPO_URL } from "./updates";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
@@ -24,8 +25,8 @@ export async function showSettings(section: Section = "ai") {
   current = section;
   if (!host) {
     host = h("div", { class: "settings-tab" });
-    render();
   }
+  render();
   await openCustomTab({
     id: "kodu-settings",
     title: "Settings",
@@ -209,6 +210,28 @@ function renderTerminal() {
 
 function renderAI() {
   bodyEl!.append(
+    h("div", { class: "settings-section-title" }, "Provider tabs"),
+    h("div", { class: "muted small" }, "Open a folder, then launch a tab to sign in. Each provider manages its own account, tools and permissions. No Kodu gateway key is required."),
+  );
+  for (const id of ["codex", "claude", "gemini"] as const) {
+    const { name, setup } = providers[id];
+    const status = h("span", { class: "muted small" }, "Checking…");
+    const launch = h("button", { class: "btn small", onclick: () => void openAgentSession(id) }, "New tab");
+    const controls = h("div", { class: "provider-controls" }, status,
+      h("button", { class: "btn small", onclick: () => void openUrl(setup) }, "Setup guide"), launch);
+    const key = id === "claude" ? "claudeCode.path" : `${id}.path` as const;
+    const path = textInput(key, "Executable path", "Leave blank for automatic detection", "Automatic");
+    const check = async () => {
+      const cli = await (id === "claude" ? claudeStatus(true) : findAgent(id)).catch(() => null);
+      status.textContent = cli?.path ? "Installed" : "Not found";
+      status.title = cli?.path ?? "Install the CLI or specify its executable path";
+    };
+    path.querySelector("input")!.addEventListener("blur", check);
+    void check();
+    bodyEl!.append(row(name, controls, id === "gemini" ? "Antigravity CLI or Gemini CLI" : undefined),
+      h("details", null, h("summary", { class: "muted small" }, `${name} path`), path));
+  }
+  bodyEl!.append(
     h("div", { class: "settings-section-title" }, "Models", h("span", { class: "muted small" }, "per task — or pick per chat in the model browser")),
     textInput("ai.chatModel", "Agent / Ask model", "full model id, e.g. openai/gpt-5-mini"),
     textInput("ai.planModel", "Plan model", "empty = Agent model"),
@@ -244,10 +267,6 @@ function renderAI() {
 
 /** Claude Code backend: CLI status plus the token optimizations (index over MCP, Headroom, Ponytail). */
 function renderClaudeCode() {
-  const status = h("span", { class: "muted small" }, "checking…");
-  void claudeStatus(true).then((st) => {
-    status.textContent = st.path ? `${st.version ?? "installed"} · AI → New Claude Code Session (Ctrl+Alt+C)` : "not found: install Claude Code, or set its path below";
-  });
   const headroomState = h("span", { class: "muted small" }, "");
   const refreshHeadroom = () => {
     if (!state.settings["claudeCode.headroom"]) { headroomState.textContent = "off"; return; }
@@ -266,8 +285,7 @@ function renderClaudeCode() {
     ponyBtn.classList.toggle("on", state.settings["claudeCode.ponytail"]);
   } }, h("span", { class: "knob" }));
   bodyEl!.append(
-    h("div", { class: "settings-section-title" }, "Claude Code", status),
-    textInput("claudeCode.path", "claude.exe path", "empty = find it on PATH", "%USERPROFILE%/.local/bin/claude.exe"),
+    h("div", { class: "settings-section-title" }, "Claude Code"),
     toggle("claudeCode.codebaseSearch", "Codebase index over MCP", "gives Claude Code Kodu's semantic codebase_search (needs a built index) instead of many Grep/Read calls"),
     row("Headroom compression", h("div", { class: "row-inline" }, headroomState, headroomBtn), "routes requests through a local Headroom proxy that compresses tool output; needs pip install \"headroom-ai[proxy]\""),
     numInput("claudeCode.headroomPort", "Headroom port", undefined, 1024, 65535),

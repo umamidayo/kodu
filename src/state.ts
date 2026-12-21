@@ -69,6 +69,8 @@ export interface Settings {
   "updates.autoCheck": boolean;
   /** Path to claude.exe; empty = find it on PATH. */
   "claudeCode.path": string;
+  "codex.path": string;
+  "gemini.path": string;
   /** Serve Kodu's codebase index to Claude Code over MCP (codebase_search). */
   "claudeCode.codebaseSearch": boolean;
   /** Route Claude Code through a local Headroom compression proxy. */
@@ -131,6 +133,8 @@ export const defaultSettings: Settings = {
   "discord.showAiStatus": true,
   "updates.autoCheck": true,
   "claudeCode.path": "",
+  "codex.path": "",
+  "gemini.path": "",
   "claudeCode.codebaseSearch": true,
   "claudeCode.headroom": false,
   "claudeCode.headroomPort": 8787,

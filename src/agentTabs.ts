@@ -1,6 +1,4 @@
-// Claude Code panel: the real `claude` terminal app in an editor tab (one session per tab), so every
-// Claude Code feature works — slash commands, plan mode, /usage, /rewind, sub-agents, plugins.
-// Kodu adds its token savers at launch: Headroom (env), the codebase index over MCP, Ponytail's level.
+// Each provider owns its interactive sign-in, history, tools and permission prompts.
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { invoke } from "@tauri-apps/api/core";
@@ -13,20 +11,35 @@ import { attachPty, ptyReady } from "./terminal";
 import { openCustomTab, setCustomTabTitle, setCustomTabTooltip, activeFile } from "./editor";
 import { claudeStatus, claudeEnv, mcpConfigFile, CODEBASE_HINT, type Report } from "./claudeCode";
 
+export const providers = {
+  codex: { name: "Codex", setup: "https://developers.openai.com/codex/cli/" },
+  claude: { name: "Claude Code", setup: "https://code.claude.com/docs/en/setup" },
+  gemini: { name: "Gemini", setup: "https://antigravity.google/docs/getting-started/?tab=cli" },
+};
+type Provider = keyof typeof providers;
+export function findAgent(provider: Exclude<Provider, "claude">) {
+  return invoke<{ path: string; args: string[] } | null>("agent_cli", {
+    provider, custom: state.settings[`${provider}.path`] ?? "",
+  });
+}
+
 interface Session {
+  provider: Provider;
+  root: string;
+  starting: boolean;
+  observer: ResizeObserver;
   tabId: string;
   pty: number;
   term: Terminal;
   fit: FitAddon;
   el: HTMLElement;
   exited: boolean;
-  /** Which token savers this session was launched with (shown in the tab tooltip). */
   note: string;
   detach: () => void;
 }
 
 const sessions: Session[] = [];
-let lastFocused: Session | null = null;
+let lastClaude: Session | null = null;
 let seq = 0;
 
 type Spec = Awaited<ReturnType<typeof launchSpec>>;
@@ -35,8 +48,18 @@ type Spec = Awaited<ReturnType<typeof launchSpec>>;
 const reporter = (s: Session): Report => (msg, done) => s.term.write(`\r\x1b[2K${msg}${done ? "\r\n" : ""}`);
 const seconds = (since: number) => ((performance.now() - since) / 1000).toFixed(1);
 
-/** Builds the launch: claude.exe, its args (MCP index, prompt hint) and env (Headroom, Ponytail). Reports each step. */
-async function launchSpec(root: string, extra: string[], report: Report) {
+/** Only Claude receives Kodu's MCP configuration and optional proxy settings. */
+async function launchSpec({ root, provider }: Session, extra: string[], report: Report) {
+  if (provider !== "claude") {
+    const info = providers[provider];
+    report(`Checking ${info.name}…`);
+    const cli = await findAgent(provider);
+    if (!cli) {
+      const exe = provider === "gemini" ? "Antigravity CLI (agy.exe) or Gemini CLI" : "Codex CLI";
+      throw new Error(`Couldn't find ${exe}. Set the executable in Settings → AI or install it and restart Kodu.\r\nCtrl+click for setup: ${info.setup}`);
+    }
+    return { ...cli, env: {}, note: cli.args[0] ?? cli.path };
+  }
   report("Checking Claude Code…");
   const st = await claudeStatus(true);
   if (!st.path) throw new Error("Claude Code isn't installed. Install it (npm i -g @anthropic-ai/claude-code, or the native installer), or set its path in Settings → AI → Claude Code.");
@@ -53,30 +76,39 @@ async function launchSpec(root: string, extra: string[], report: Report) {
 }
 
 async function spawn(s: Session, spec: Spec, report: Report, started: number) {
-  report("Starting Claude Code…");
+  const name = providers[s.provider].name;
+  report(`Starting ${name}…`);
+  const envRemove = s.provider === "claude" ? await invoke<string[]>("claude_inherited_vars") : [];
   await ptyReady();
+  if (!sessions.includes(s)) return;
   s.fit.fit();
   s.pty = await invoke<number>("pty_spawn", {
-    cwd: state.root, shell: spec.path, args: spec.args,
+    cwd: s.root, shell: spec.path, args: spec.args,
     env: { ...spec.env, FORCE_COLOR: "1" },
-    envRemove: await invoke<string[]>("claude_inherited_vars"),
+    envRemove,
     cols: s.term.cols || 100, rows: s.term.rows || 30,
   });
+  if (!sessions.includes(s)) {
+    await invoke("pty_kill", { id: s.pty });
+    return;
+  }
   s.exited = false;
   s.note = spec.note;
-  setCustomTabTooltip(s.tabId, `Claude Code · ${spec.note}`);
+  setCustomTabTooltip(s.tabId, `${name} · ${spec.note}`);
+  report(`\x1b[32m✓ Launched in ${seconds(started)} s\x1b[0m`, true);
   s.detach = attachPty(s.pty, (d) => s.term.write(d), () => {
     s.exited = true;
-    s.term.write("\r\n\x1b[90m[Claude Code exited. Press Enter to continue the session, or close the tab.]\x1b[0m\r\n");
+    void invoke("pty_kill", { id: s.pty }).catch(() => {});
+    const action = s.provider === "claude" ? "continue the session" : "restart";
+    s.term.write(`\r\n\x1b[90m[${name} exited. Press Enter to ${action}, or close the tab.]\x1b[0m\r\n`);
   });
-  report(`\x1b[32m✓ Launched in ${seconds(started)} s\x1b[0m`, true);
 }
 
-/** Opens a new Claude Code session tab. `extra` are CLI args, e.g. ["--continue"]. */
-export async function openClaudeSession(extra: string[] = []) {
-  if (!state.root) return toast("Open a folder first: Claude Code works in the workspace folder.", "error");
-  const started = performance.now();
-  const tabId = `claude-${++seq}`;
+export async function openAgentSession(provider: Provider, extra: string[] = []) {
+  const name = providers[provider].name;
+  const root = state.root;
+  if (!root) return toast(`Open a workspace folder before starting ${name}.`, "error");
+  const tabId = `${provider}-${++seq}`;
   const term = new Terminal({
     fontFamily: state.settings.fontFamily,
     fontSize: state.settings["terminal.fontSize"],
@@ -88,14 +120,21 @@ export async function openClaudeSession(extra: string[] = []) {
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
-  const el = h("div", { class: "claude-term" });
-  const s: Session = { tabId, pty: -1, term, fit, el, exited: true, note: "starting…", detach: () => {} };
+  const el = h("div", { class: "agent-term" });
+  const observer = new ResizeObserver(() => {
+    if (!el.offsetParent) return;
+    try {
+      fit.fit();
+      if (!s.exited) void invoke("pty_resize", { id: s.pty, cols: term.cols, rows: term.rows }).catch(() => {});
+    } catch { /* not laid out yet */ }
+  });
+  const s: Session = { provider, root, observer, starting: false, tabId, pty: -1, term, fit, el, exited: true, note: "starting…", detach: () => {} };
   sessions.push(s);
 
   const write = (data: string) => { if (!s.exited) void invoke("pty_write", { id: s.pty, data }); };
   term.onData((data) => {
     if (s.exited) {
-      if (data === "\r") void restart(s);
+      if (data === "\r") void launch(s, provider === "claude" && s.pty >= 0 ? ["--continue"] : extra);
       return;
     }
     write(data);
@@ -103,7 +142,7 @@ export async function openClaudeSession(extra: string[] = []) {
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
     // Shift+Enter: newline in the prompt (what /terminal-setup binds in VS Code).
-    if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); write("\x1b\r"); return false; }
+    if (provider === "claude" && e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); write("\x1b\r"); return false; }
     // Ctrl+C copies a selection; without one it goes to Claude Code (interrupt / exit).
     if (e.ctrlKey && !e.shiftKey && e.key === "c" && term.hasSelection()) { void navigator.clipboard.writeText(term.getSelection()); term.clearSelection(); return false; }
     // Ctrl+V pastes text (bracketed); with no text on the clipboard Claude Code reads it itself (images).
@@ -115,64 +154,60 @@ export async function openClaudeSession(extra: string[] = []) {
     return true;
   });
   term.onTitleChange((title) => {
-    const t = title.trim() || "Claude Code";
+    const label = title.trim() || name;
+    const t = label.startsWith(name) ? label : `${name} · ${label}`;
     setCustomTabTitle(tabId, t, `${t}\n${s.note}`);
   });
-  el.addEventListener("focusin", () => { lastFocused = s; });
+  if (provider === "claude") el.addEventListener("focusin", () => { lastClaude = s; });
 
   // The tab opens before anything slow happens, so the startup steps are visible from the first click.
-  await openCustomTab({ id: tabId, title: "Claude Code", tooltip: "Claude Code · starting…", icon: "sparkle", el, onClose: () => close(s) });
+  await openCustomTab({ id: tabId, title: name, tooltip: `${name} · starting…`, icon: "sparkle", el, onClose: () => close(s) });
+  if (!sessions.includes(s)) return;
   term.open(el);
-  term.registerLinkProvider(linkProvider(term, state.root));
-  new ResizeObserver(() => {
-    if (!el.offsetParent) return;
-    try {
-      fit.fit();
-      if (!s.exited) void invoke("pty_resize", { id: s.pty, cols: term.cols, rows: term.rows }).catch(() => {});
-    } catch { /* not laid out yet */ }
-  }).observe(el);
-
-  const report = reporter(s);
-  try {
-    const spec = await launchSpec(state.root, extra, report);
-    await spawn(s, spec, report, started);
-  } catch (err) {
-    report(`\x1b[31m✗ ${String((err as Error).message ?? err)}\x1b[0m`, true);
-    report("\x1b[90mPress Enter to retry, or close the tab.\x1b[0m", true);
-  }
-  lastFocused = s;
-  requestAnimationFrame(() => term.focus());
+  term.registerLinkProvider(linkProvider(term, root));
+  observer.observe(el);
+  requestAnimationFrame(() => { if (el.offsetParent) term.focus(); });
+  await launch(s, extra);
+  return s;
 }
 
-async function restart(s: Session) {
+async function launch(s: Session, extra: string[]) {
+  if (s.starting) return;
+  s.starting = true;
   s.detach();
   const report = reporter(s);
   const started = performance.now();
-  report("Continuing the session…", true);
   try {
-    await spawn(s, await launchSpec(state.root!, ["--continue"], report), report, started);
+    await spawn(s, await launchSpec(s, extra, report), report, started);
   } catch (err) {
+    if (!sessions.includes(s)) return;
     report(`\x1b[31m✗ ${String((err as Error).message ?? err)}\x1b[0m`, true);
+    report("\x1b[90mPress Enter to retry, or close the tab.\x1b[0m", true);
+  } finally {
+    s.starting = false;
   }
 }
 
 function close(s: Session) {
+  s.observer.disconnect();
   s.detach();
   if (!s.exited) void invoke("pty_kill", { id: s.pty }).catch(() => {});
   s.term.dispose();
   sessions.splice(sessions.indexOf(s), 1);
-  if (lastFocused === s) lastFocused = sessions[sessions.length - 1] ?? null;
+  if (lastClaude === s) lastClaude = null;
 }
 
 /** Types text into the most recent Claude Code session (opening one if none), without sending it. */
 export async function sendToClaude(text: string) {
-  let s = lastFocused && sessions.includes(lastFocused) && !lastFocused.exited ? lastFocused : sessions.find((x) => !x.exited);
+  const available = (x: Session) => x.provider === "claude" && x.root === state.root && !x.exited;
+  let s = lastClaude && available(lastClaude) ? lastClaude : sessions.find(available);
   if (!s) {
-    await openClaudeSession();
-    s = sessions[sessions.length - 1];
-    if (!s) return;
+    const opened = await openAgentSession("claude");
+    if (!opened || !available(opened)) return;
+    s = opened;
     await new Promise((r) => setTimeout(r, 1500)); // let the prompt come up
   }
+  if (!sessions.includes(s) || !available(s)) return;
   await openCustomTab({ id: s.tabId, title: "Claude Code", icon: "sparkle", el: s.el });
   s.term.paste(text);
   s.term.focus();
@@ -190,8 +225,12 @@ export async function addSelectionToClaude() {
   await sendToClaude(ref);
 }
 
-/** True when keyboard focus is inside a Claude Code session (Kodu leaves most shortcuts to it). */
-export const inClaudeTerm = (el: EventTarget | null) => !!(el as HTMLElement | null)?.closest?.(".claude-term");
+export const inAgentTerm = (el: EventTarget | null) => !!(el as HTMLElement | null)?.closest?.(".agent-term");
+
+bus.on("active-editor", () => {
+  const current = sessions.find(s => s.el.offsetParent);
+  if (current) requestAnimationFrame(() => { if (current.el.offsetParent) current.term.focus(); });
+});
 
 bus.on("settings", () => sessions.forEach((s) => { s.term.options.fontSize = state.settings["terminal.fontSize"]; }));
 bus.on("theme", () => sessions.forEach((s) => { s.term.options.theme = terminalTheme(); }));

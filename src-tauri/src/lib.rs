@@ -1,4 +1,5 @@
 mod ai;
+mod agent_cli;
 mod claude;
 mod fs;
 mod git;
@@ -161,6 +162,7 @@ pub fn run() {
             web::fetch_url,
             web::web_search,
             claude::claude_status,
+            agent_cli::agent_cli,
             claude::claude_exe,
             claude::claude_inherited_vars,
             claude::claude_cli,

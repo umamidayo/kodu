@@ -2,6 +2,17 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.4.0] - 2026-12-21
+
+### AI provider tabs
+- Open Codex, Claude Code and Gemini side by side from the AI menu. Each tab uses the provider's own sign-in, tools and permission prompts.
+- Choose AI → Set Up Provider Tabs to check installed tools, open setup guides or specify executable paths. Gemini supports Antigravity CLI and Gemini CLI.
+
+### Editor and chat fixes
+- Explorer skips Git-only refreshes. Kodu batches file changes when you return to the IDE and avoids rebuilding tabs for unrelated files.
+- Toggle Terminal is first in the Terminal menu. New Terminal opens a single shell even when the panel starts closed.
+- The chat meter estimates usage against the model's context window and lists the compaction threshold separately. Reopening chat no longer attaches the same selection repeatedly.
+
 ## [0.3.0] - 2026-12-13
 
 ### Editor and sidebar
