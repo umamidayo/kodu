@@ -49,7 +49,7 @@ Kodu checks for updates automatically. You can also check under **Settings → A
 | Quick open | <kbd>Ctrl</kbd> + <kbd>P</kbd> | Command palette | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>P</kbd> |
 | Source Control | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>G</kbd> | Preview | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> |
 
-[All shortcuts](docs/guide.md#keyboard-shortcuts) · [Report an issue](https://github.com/umamidayo/kodu/issues)
+[All shortcuts](docs/guide.md#keyboard-shortcuts) · [Report a bug](https://github.com/umamidayo/kodu/issues) · [Report a vulnerability privately](SECURITY.md)
 
 ---
 
