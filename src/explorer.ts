@@ -58,7 +58,13 @@ export function initExplorer(host: HTMLElement) {
   });
   host.append(header, treeEl);
 
-  bus.on("fs-changed", debounce(() => refreshAll(), 150));
+  const refreshFiles = debounce(() => refreshAll(), 150);
+  bus.on("fs-changed", (payload) => {
+    const change = payload as { git?: boolean; paths?: string[] } | undefined;
+    // Git-only updates are handled by the in-place decorations below.
+    if (change?.git && change.paths?.length === 0) return;
+    refreshFiles();
+  });
   bus.on("git-status", (s) => {
     gitStatus = s as Map<string, string>;
     // Update the existing rows in place; a full render() rebuilds row elements and

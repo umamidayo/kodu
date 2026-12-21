@@ -113,7 +113,8 @@ export async function refreshGit() {
   try {
     // "-- ." scopes status to the workspace: opened inside a bigger repo (e.g. a home folder
     // under git), git would otherwise enumerate every untracked file in that whole repo.
-    const out = await g(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all", "--", "."]);
+    // Avoid index writes that trigger another status check through the watcher.
+    const out = await g(["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all", "--", "."]);
     gitState.isRepo = true;
     parseStatus(out);
   } catch {

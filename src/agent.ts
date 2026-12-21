@@ -1110,7 +1110,7 @@ async function runAgent(modelOverride?: string) {
       const sysByMode = new Map<Mode, string>();
       for (const m of ["agent", "plan", "ask"] as Mode[]) sysByMode.set(m, await systemPrompt(m));
       const sys = sysByMode.get(mode)!;
-      sysForMeter = sys;
+      sysForMeter.set(c, sys);
       const toolsFor = (m: Mode) => {
         const allowed = toolNames(m);
         return [...TOOLS.filter((t) => allowed.has(t.function.name)), ...(m === "agent" ? mcpDefs() : [])];
@@ -2005,7 +2005,7 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
 }
 
 /** Token estimate of the last system prompt (cached so the meter can include it cheaply). */
-let sysForMeter = "";
+const sysForMeter = new WeakMap<Chat, string>();
 
 function formatDuration(ms: number) {
   const s = Math.max(1, Math.round(ms / 1000));
@@ -2701,7 +2701,7 @@ function renderChips() {
     const c: Ctx = sel && !sel.isEmpty() ? { kind: "selection", path: af.path, startLine: sel.startLineNumber, endLine: sel.endLineNumber } : { kind: "file", path: af.path };
     chipsEl.append(chipEl(c, () => { includeCurrent = false; renderChips(); }, true));
   }
-  chips.forEach((c, i) => chipsEl.append(chipEl(c, () => { chips.splice(i, 1); renderChips(); })));
+  chips.forEach((c, i) => chipsEl.append(chipEl(c, () => { chips.splice(i, 1); renderChips(); updateCtxMeter(); })));
   chipsEl.append(h("button", { class: "chip add", title: "Attach files or folders: type @ (or @/ to browse), drag them here, or paste", onclick: () => attachWorkspaceFile() }, icon("mention")));
   if (af && !includeCurrent) chipsEl.append(h("button", { class: "chip add", title: "Include current file", onclick: () => { includeCurrent = true; renderChips(); } }, icon("add"), basename(af.path)));
 }
@@ -2776,19 +2776,18 @@ function updateCtxMeter() {
   // for every message before the fold point (exactly as compactMessages sends it).
   const msgs = summarizedView(chat.messages, chat).view;
   const draft = [inputEl.value, ...chips.map(c => c.text ?? "")].join("");
-  const { used, budget, pct } = contextUsage(model, sysForMeter, draft ? [...msgs, { role: "user", content: draft }] : msgs);
-  ctxMeterEl.setAttribute("aria-valuenow", String(pct));
+  const { used, budget, capacity, pct } = contextUsage(model, sysForMeter.get(chat) ?? "", draft ? [...msgs, { role: "user", content: draft }] : msgs);
+  if (pct === null) ctxMeterEl.removeAttribute("aria-valuenow");
+  else ctxMeterEl.setAttribute("aria-valuenow", String(pct));
   const C = 2 * Math.PI * 8;
   const ring = ctxMeterEl.querySelector<SVGCircleElement>(".ctx-ring-fg");
-  if (ring) ring.style.strokeDashoffset = String(C * (1 - pct / 100));
-  ctxMeterEl.querySelector<HTMLElement>(".ctx-pct")!.textContent = `${pct}%`;
-  const info = modelInfo(model);
+  if (ring) ring.style.strokeDashoffset = String(C * (1 - (pct ?? 0) / 100));
+  ctxMeterEl.querySelector<HTMLElement>(".ctx-pct")!.textContent = pct === null ? `~${used.toLocaleString()} tokens` : `${pct}%`;
   const summary = chat.summary ? `\nOlder turns summarized (full history still in this chat).` : "";
-  const warn = pct >= 100 ? "\nOver budget — the next request will be summarized." : pct >= 85 ? "\nApproaching the compaction threshold." : "";
-  ctxMeterEl.title = `Context: ~${Math.round(used / 1000)}k of ${Math.round(budget / 1000)}k tokens (${pct}%)\n` +
-    `Model window: ${info ? Math.round(info.context / 1000) + "k" : "?"} tokens${summary}${warn}`;
-  ctxMeterEl.classList.toggle("ctx-warn", pct >= 85 && pct < 100);
-  ctxMeterEl.classList.toggle("ctx-full", pct >= 100);
+  const threshold = isClaudeModel(model) ? "" : `\nKodu compaction threshold: ${budget.toLocaleString()} tokens`;
+  ctxMeterEl.title = `Estimated context: ~${used.toLocaleString()} tokens\nModel window: ${capacity ? capacity.toLocaleString() + " tokens" : "unknown"}${threshold}${summary}`;
+  ctxMeterEl.classList.toggle("ctx-warn", pct !== null && pct >= 85 && pct < 100);
+  ctxMeterEl.classList.toggle("ctx-full", pct === 100);
 }
 
 function editUserMessage(m: UIMsg) {
@@ -3110,10 +3109,15 @@ export function focusChat() {
   const af = activeFile();
   if (af?.selection && !af.selection.isEmpty()) {
     const sel = af.selection;
-    chips.push({ kind: "selection", path: af.path, startLine: sel.startLineNumber, endLine: sel.endLineNumber, text: af.model.getValueInRange(sel) });
+    const text = af.model.getValueInRange(sel);
+    if (!chips.some(c => c.kind === "selection" && k(c.path) === k(af.path) &&
+      c.startLine === sel.startLineNumber && c.endLine === sel.endLineNumber && c.text === text)) {
+      chips.push({ kind: "selection", path: af.path, startLine: sel.startLineNumber, endLine: sel.endLineNumber, text });
+    }
     includeCurrent = false;
   }
   renderChips();
+  updateCtxMeter();
   inputEl.focus();
 }
 

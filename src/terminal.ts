@@ -99,10 +99,10 @@ export function initTerminal(panel: HTMLElement) {
   bus.on("theme", () => terms.forEach((t) => { t.term.options.theme = terminalTheme(); }));
   bus.on("terminal-insert", async (text) => {
     bus.emit("toggle-panel", true);
-    if (!activeTerm) await newTerminal();
+    if (!activeTerm) await starting;
     if (activeTerm) { void invoke("pty_write", { id: activeTerm.id, data: text as string }); activeTerm.term.focus(); }
   });
-  bus.on("terminal-new", (cwd) => { bus.emit("toggle-panel", true); void newTerminal(cwd as string); });
+  bus.on("terminal-new", (cwd) => { void newTerminal(cwd as string); });
 }
 
 // Dev servers print their address ("Local: http://localhost:5173/"); offer to open it in the preview.
@@ -141,7 +141,20 @@ function profileMenu(e: MouseEvent) {
 }
 
 /** Opens a terminal in `cwd` (default: workspace root) using a shell profile id (default: the user's default). */
+let starting: Promise<void> | undefined;
+
 export async function newTerminal(cwd?: string, profileId?: string) {
+  // Register the launch before showing the panel so it won't start a second shell.
+  const launch = starting = startShell(cwd, profileId);
+  try {
+    bus.emit("toggle-panel", true);
+    await launch;
+  } finally {
+    if (starting === launch) starting = undefined;
+  }
+}
+
+async function startShell(cwd?: string, profileId?: string) {
   const dir = cwd ?? state.root ?? "C:\\";
   await profilesLoaded;
   const profile = profiles.find((p) => p.id === profileId) ?? defaultProfile();
@@ -222,7 +235,7 @@ function renderTabs() {
 
 /** Called when the panel becomes visible. */
 export function onPanelShown() {
-  if (!terms.length) void newTerminal();
+  if (!terms.length && !starting) void newTerminal();
   else if (activeTerm) requestAnimationFrame(() => { fitActive(); activeTerm!.term.focus(); });
 }
 

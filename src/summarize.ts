@@ -114,9 +114,11 @@ export function estimateMessagesTokens(msgs: SummableMsg[]): number {
   }, 0);
 }
 
-/** Overall context usage: system prompt + history, against the compaction limit. */
-export function contextUsage(model: string, sys: string, msgs: SummableMsg[]): { used: number; budget: number; pct: number } {
+/** The model window and Kodu's earlier compaction threshold are distinct. */
+export function contextUsage(model: string, sys: string, msgs: SummableMsg[]) {
   const used = estimateTokens(sys) + estimateMessagesTokens(msgs);
   const budget = promptLimit(model);
-  return { used, budget, pct: Math.min(100, Math.round((used / budget) * 100)) };
+  const capacity = modelInfo(model)?.context;
+  const pct = capacity && capacity > 0 ? Math.min(100, Math.floor(used * 100 / capacity)) : null;
+  return { used, budget, capacity, pct };
 }

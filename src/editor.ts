@@ -208,14 +208,17 @@ export async function reloadFromDisk(paths: string[]) {
   for (const p of paths) {
     const e = files.get(key(p));
     if (!e) continue;
-    if (!(await fs.exists(p))) {
-      e.deleted = true;
-      continue;
-    }
-    e.deleted = false;
-    if (isDirty(p)) continue;
     try {
+      const deleted = !(await fs.exists(p));
+      if (files.get(key(p)) !== e) continue;
+      if (!!e.deleted !== deleted) {
+        e.deleted = deleted;
+        scheduleTabsRender();
+      }
+      if (deleted || isDirty(p)) continue;
+      const version = e.model.getVersionId();
       const text = await fs.readFile(p);
+      if (files.get(key(p)) !== e || e.model.getVersionId() !== version || isDirty(p)) continue;
       if (text !== e.model.getValue()) {
         e.model.pushEditOperations([], [{ range: e.model.getFullModelRange(), text }], () => null);
         e.savedVersion = e.model.getAlternativeVersionId();
@@ -224,7 +227,6 @@ export async function reloadFromDisk(paths: string[]) {
       /* unreadable now; ignore */
     }
   }
-  renderTabs();
 }
 
 /**

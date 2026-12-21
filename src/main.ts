@@ -310,7 +310,7 @@ C("view.explorer", "View: Show Explorer", () => showView("explorer"), "Ctrl+Shif
 C("view.search", "Search: Find in Files", () => focusSearch(ed.activeFile()?.selection && !ed.activeFile()!.selection!.isEmpty() ? ed.activeFile()!.model.getValueInRange(ed.activeFile()!.selection!) : undefined), "Ctrl+Shift+F");
 C("view.git", "View: Show Source Control", () => showView("git"), "Ctrl+Shift+G");
 C("view.terminal", "View: Toggle Terminal", () => togglePanel(), "Ctrl+`");
-C("terminal.new", "Terminal: New Terminal", () => { togglePanel(true); void newTerminal(); }, "Ctrl+Shift+`");
+C("terminal.new", "Terminal: New Terminal", () => newTerminal(), "Ctrl+Shift+`");
 C("view.chat", "AI: Toggle Chat", () => (layout.chatOpen && isChatFocused() ? toggleChat(false) : toggleChat(true)), "Ctrl+L");
 C("view.wordWrap", "View: Toggle Word Wrap", () => updateSetting("wordWrap", state.settings.wordWrap === "on" ? "off" : "on"), "Alt+Z");
 C("view.minimap", "View: Toggle Minimap", () => updateSetting("minimap", !state.settings.minimap));
@@ -484,7 +484,7 @@ initMenubar(menubarHost, [
   { label: "Selection", items: () => ["sel.all", "sel.expand", "sel.shrink", "-", "sel.copyUp", "sel.copyDown", "sel.moveUp", "sel.moveDown", "-", "sel.cursorAbove", "sel.cursorBelow", "sel.nextMatch", "sel.allMatches"] },
   { label: "View", items: () => [{ label: "Command Palette…", keybinding: "Ctrl+Shift+P", run: () => void showCommandPalette() }, "-", "view.explorer", "view.search", "view.git", "view.chat", "view.terminal", "-", "preview.open", "preview.url", "-", "view.sidebar", "view.wordWrap", "view.minimap", "-", "view.theme", "view.toggleLight", "view.transparency", "-", "view.zoomIn", "view.zoomOut", "view.zoomReset"] },
   { label: "Go", items: () => ["nav.back", "nav.forward", "-", "file.quickOpen", "editor.gotoLine", "editor.symbol", "-", "editor.definition", "editor.references", "editor.rename", "-", "view.nextTab", "view.prevTab", "explorer.revealActive"] },
-  { label: "Terminal", items: () => ["terminal.new", "-", ...shellProfiles().map((p) => `terminal.new.${p.id}`), "-", "view.terminal"] },
+  { label: "Terminal", items: () => ["view.terminal", "terminal.new", "-", ...shellProfiles().map((p) => `terminal.new.${p.id}`)] },
   { label: "AI", items: () => ["view.chat", "ai.newChat", "ai.inlineEdit", "-", "claude.new", "claude.continue", "claude.resume", "claude.addSelection", "-", "ai.model", "ai.autocomplete", "-", "ai.acceptAll", "ai.rejectAll", "ai.autoApprove", "-", "ai.credits", "ai.key"] },
   { label: "Git", items: () => ["git.commit", "git.commitPush", "git.message", "-", "git.pull", "git.push", "git.sync", "git.fetch", "-", "git.checkout", "git.refresh"] },
   { label: "Help", items: () => ["help.getStarted", "help.shortcuts", "help.patchNotes", "help.checkUpdates", "help.about", "-", "dev.reload", "dev.revealSettingsFolder"] },
@@ -552,7 +552,7 @@ document.addEventListener("contextmenu", (e) => {
 // ---------------- Wiring ----------------
 
 bus.on("shell-profiles", () => {
-  for (const p of shellProfiles()) C(`terminal.new.${p.id}`, `Terminal: New ${p.name}`, () => { togglePanel(true); void newTerminal(undefined, p.id); });
+  for (const p of shellProfiles()) C(`terminal.new.${p.id}`, `Terminal: New ${p.name}`, () => newTerminal(undefined, p.id));
 });
 bus.on("open-folder", () => void openFolderDialog());
 bus.on("open-path", (p) => void ed.openFile(p as string));
@@ -600,9 +600,22 @@ async function boot() {
   applyLayout();
   ed.monaco.editor.onDidChangeMarkers(() => renderStatus());
 
-  await listen<{ paths: string[]; git: boolean }>("fs-changed", (e) => {
-    bus.emit("fs-changed", e.payload);
-    void ed.reloadFromDisk(e.payload.paths);
+  // Combine queued watcher events on resume without delaying continuous writes indefinitely.
+  const pendingPaths = new Set<string>();
+  let gitChanged = false;
+  let flushTimer: number | undefined;
+  await listen<{ paths: string[]; git: boolean }>("fs-changed", ({ payload }) => {
+    for (const path of payload.paths) pendingPaths.add(path);
+    gitChanged ||= payload.git;
+    if (flushTimer !== undefined) return;
+    flushTimer = window.setTimeout(() => {
+      flushTimer = undefined;
+      const change = { paths: [...pendingPaths], git: gitChanged };
+      pendingPaths.clear();
+      gitChanged = false;
+      bus.emit("fs-changed", change);
+      if (change.paths.length) void ed.reloadFromDisk(change.paths);
+    }, 100);
   });
 
   const win = getCurrentWindow();
