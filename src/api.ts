@@ -38,8 +38,8 @@ export const fs = {
   showInExplorer: (path: string) => invoke<void>("show_in_explorer", { path }),
 };
 
-export const search = (root: string, query: string, regex: boolean, caseSensitive: boolean, maxResults?: number) =>
-  invoke<SearchMatch[]>("search", { root, query, regex, caseSensitive, maxResults });
+export const search = (root: string, query: string, regex: boolean, caseSensitive: boolean, maxResults?: number, path?: string) =>
+  invoke<SearchMatch[]>("search", { root, query, regex, caseSensitive, maxResults, path });
 
 export const git = (cwd: string, args: string[]) => invoke<string>("git", { cwd, args });
 

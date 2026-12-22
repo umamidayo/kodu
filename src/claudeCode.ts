@@ -16,6 +16,8 @@ import { fs, relative, join } from "./api";
 import { toast } from "./ui";
 import type { ChatMessage, ToolCall } from "./ai";
 import { checkLogin } from "./providerRequests";
+import { recordClaudeLimits } from "./providerQuota";
+import { indexStatus } from "./indexer";
 
 export const CLAUDE_PREFIX = "claude-code/";
 export const CLAUDE_MODELS: { id: string; name: string }[] = [
@@ -122,8 +124,8 @@ async function configDir(): Promise<string> {
 /** MCP config serving Kodu's codebase index to Claude Code, or null when off / no index is built. */
 export async function mcpConfigFile(root: string): Promise<string | null> {
   if (!state.settings["claudeCode.codebaseSearch"]) return null;
-  const chunks = await invoke<{ chunks: number }>("index_status", { root }).then((s) => s.chunks).catch(() => 0);
-  if (!(chunks > 0)) return null;
+  const index = await indexStatus(root);
+  if (!index?.chunks || index.model !== state.settings["ai.indexModel"]) return null;
   const exe = await invoke<string>("claude_exe");
   // One file per workspace, so sessions in different windows don't overwrite each other's root.
   const name = `mcp-${[...root.toLowerCase()].reduce((h, c) => (Math.imul(h, 31) + c.charCodeAt(0)) >>> 0, 7).toString(16)}.json`;
@@ -232,7 +234,7 @@ export interface ClaudeTurn {
   /** Asks the user to approve a non-Kodu MCP tool call. */
   approveTool: (callId: string) => Promise<boolean>;
   /** Records a file's content before the agent changes it (review bar + checkpoints). */
-  track: (absPath: string, original: string | null) => void;
+  track: (absPath: string, original: string | null) => Promise<void>;
   onSession: (id: string) => void;
 }
 
@@ -255,6 +257,8 @@ const resultText = (c: unknown): string =>
 
 /** Runs one user turn through Claude Code, appending assistant/tool messages to `t.msgs`. */
 export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
+  const custom = state.settings["claudeCode.path"] ?? "";
+  const turnStart = t.msgs.length;
   await checkLogin("claude");
   if (t.signal.aborted) return;
   ensureHookListener();
@@ -284,6 +288,8 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
   let gotResult = false;
   let stopped = false;
 
+  // A family name echoed back by the CLI does not resolve a version.
+  const reportedId = (id: unknown) => typeof id === "string" && id && !/^(default|opus|haiku|sonnet|<synthetic>)$/.test(id) ? id : undefined;
   let sessionModel: string | undefined;
   const newAssistant = () => {
     assistant = { replyModel: t.model, reportedModel: sessionModel, role: "assistant", content: "", tool_calls: [] };
@@ -312,8 +318,8 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
       if (t.mode !== "agent") return { decision: "deny", reason: `${t.mode === "ask" ? "Ask" : "Plan"} mode is read-only in Kodu.` };
       const path = String(input.file_path ?? input.notebook_path ?? "");
       if (path) {
-        const original = await fs.readFile(path).catch(() => null);
-        t.track(path.replace(/\//g, "\\"), original);
+        const original = await invoke<string | null>("read_checkpoint_file", { root: t.root, path });
+        await t.track(path.replace(/\//g, "\\"), original);
         t.render();
       }
       return { decision: "allow" };
@@ -336,10 +342,13 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
 
   const handle = (e: any) => {
     if (e.parent_tool_use_id) return; // sub-agent (Task) internals: its result card covers it
+    if ((e.type === "rate_limit_event" || (e.type === "assistant" || e.type === "result") && (e.usage_report || e.rate_limits))
+      && custom === (state.settings["claudeCode.path"] ?? "")) recordClaudeLimits(custom, e);
     switch (e.type) {
+      case "rate_limit_event": return;
       case "system":
         if (e.subtype === "init" && e.session_id) {
-          if (typeof e.model === "string") sessionModel = e.model;
+          sessionModel = reportedId(e.model);
           session = e.session_id;
           hookHandlers.set(session, hook);
           t.onSession(session);
@@ -349,7 +358,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
         const ev = e.event ?? {};
         if (ev.type === "message_start") {
           const a = newAssistant();
-          if (typeof ev.message?.model === "string") a.reportedModel = ev.message.model;
+          a.reportedModel = reportedId(ev.message?.model) ?? a.reportedModel;
           curMsgId = ev.message?.id ?? "";
           partial.add(curMsgId);
         } else if (ev.type === "content_block_start" && assistant && ev.content_block?.type === "tool_use") {
@@ -365,7 +374,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
         const m = e.message ?? {};
         const same = !!assistant && !!m.id && m.id === curMsgId;
         const a = same ? assistant! : newAssistant();
-        if (typeof m.model === "string") a.reportedModel = m.model;
+        a.reportedModel = reportedId(m.model) ?? a.reportedModel;
         curMsgId = m.id ?? "";
         const full = !partial.has(curMsgId); // no deltas: take text from the complete blocks
         for (const b of m.content ?? []) {
@@ -395,7 +404,10 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
       case "result": {
         gotResult = true;
         if (e.session_id) t.onSession(e.session_id);
-        const last = [...t.msgs].reverse().find((m) => m.role === "assistant");
+        const last = t.msgs.slice(turnStart).findLast(m => m.role === "assistant");
+        const models = Object.keys(e.modelUsage ?? {});
+        if (last && !last.reportedModel && models.length === 1 && models[0].startsWith("claude-"))
+          last.reportedModel = models[0];
         if (last && e.usage && typeof e.usage.input_tokens === "number") {
           const u = e.usage;
           last.tokens = {
@@ -440,12 +452,12 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
       }),
     ]).then((us) => {
       unlisteners.push(...us);
-      return invoke("claude_run", { id, custom: state.settings["claudeCode.path"] ?? "", cwd: t.root, args, input: userContent(prompt, t.images), env });
+      return invoke("claude_run", { id, custom, cwd: t.root, args, input: userContent(prompt, t.images), env });
     }).catch((e) => done(new Error(String(e))));
   });
 
   // Drop empty assistant shells (e.g. redacted thinking-only messages).
-  for (let i = t.msgs.length - 1; i >= 0; i--) {
+  for (let i = t.msgs.length - 1; i >= turnStart; i--) {
     const m = t.msgs[i];
     if (m.role === "assistant" && !m.content && !m.tool_calls?.length && !m.reasoning && !m.error && !m.cost) t.msgs.splice(i, 1);
     else if (m.role === "assistant" && !m.tool_calls?.length) delete m.tool_calls;

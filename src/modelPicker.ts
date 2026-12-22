@@ -49,7 +49,8 @@ export async function toggleFavorite(id: string) {
 export function shortName(id: string) {
   if (id === "codex-cli/default" || id === "gemini-cli/default" || id === "claude-code/default")
     return providerName(backend(id)) + " · Auto";
-  if (CLAUDE_MODELS.some(model => model.id === id)) return claudeModelName(id) + " (alias)";
+  if (CLAUDE_MODELS.some(model => model.id === id)) return claudeModelName(id) + " (auto)";
+  if (id.startsWith("claude-code/claude-")) return id.slice("claude-code/".length);
   if (isClaudeModel(id)) return claudeModelName(id);
   if (backend(id) !== "gateway") return modelLabel(id);
   return "Vercel · " + (modelInfo(id)?.name ?? id.split("/").pop() ?? id);
@@ -58,7 +59,21 @@ export function shortName(id: string) {
 const recentVersions = () => store.get<string[]>("chat:versions", []);
 const validVersion = (value: string) => /^[a-z0-9][a-z0-9._:/+@\[\]-]{0,159}$/i.test(value);
 
+const autoClaude = (id: string) => /^claude-code\/(default|opus|sonnet|haiku)$/.test(id);
+export function lastClaudeVersion(id: string) {
+  if (!autoClaude(id)) return;
+  const last = store.get<{ path: string; version: string } | null>("chat:reported:" + id, null);
+  if (last?.path === (state.settings["claudeCode.path"] ?? "") && validVersion(last.version)) return last.version;
+}
+
+/** A typed or saved ID is a choice. Only a provider reply can resolve an automatic selection. */
 export function rememberVersion(id: string, version: string) {
+  if (autoClaude(id) && validVersion(version) && version.startsWith("claude-"))
+    store.set("chat:reported:" + id, { path: state.settings["claudeCode.path"] ?? "", version });
+  saveVersion(id, version);
+}
+
+function saveVersion(id: string, version: string) {
   if (!validVersion(version) || backend(id) === "gateway") return;
   const full = id.slice(0, id.indexOf("/") + 1) + version;
   const recent = recentVersions();
@@ -93,7 +108,7 @@ export async function chooseVersion(target: ModelTarget) {
   }, { placeholder: providerName(route) + " · Search or enter an exact model ID" });
   if (!choice) return;
   await setModelFor(target, prefix + choice.label);
-  rememberVersion(current, choice.label);
+  saveVersion(current, choice.label);
 }
 
 export function chatModels() {

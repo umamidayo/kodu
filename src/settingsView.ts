@@ -132,20 +132,20 @@ async function loadUsage(force = false) {
 function quotaControl(provider: Provider) {
   const output = h("div", { class: "provider-quota muted small", role: "status" });
   const { name, path } = providers[provider];
-  const check = h("button", { class: "btn small", onclick: async () => {
-    check.disabled = true;
+  async function check(loginOnly: boolean) {
+    login.disabled = limits.disabled = true;
     output.textContent = "Checking…";
     try {
-      if (provider === "claude") {
-        const login = await invoke<string>("provider_login", { provider, custom: state.settings[path] });
-        output.textContent = login + ". Run /usage in the Claude Code tab for limits and reset times.";
-        return;
-      }
-      output.textContent = (await readQuota(provider, state.settings[path], true)).detail;
+      const custom = state.settings[path];
+      output.textContent = loginOnly ? await invoke<string>("provider_login", { provider, custom })
+        : (await readQuota(provider, custom, true)).detail;
     } catch (error) { output.textContent = String(error); }
-    finally { check.disabled = false; }
-  } }, provider === "claude" ? "Check login" : "Check limits");
-  return h("div", null, row(name, check), output);
+    finally { login.disabled = limits.disabled = false; }
+  }
+  const login = h("button", { class: "btn small", onclick: () => check(true) }, "Check login");
+  const limits = h("button", { class: "btn small", onclick: () => check(false) }, "Check limits");
+  if (provider === "claude") limits.title = "Run Claude Code’s /usage command";
+  return h("div", null, row(name, provider === "claude" ? h("div", { style: "display:flex;gap:6px" }, login, limits) : limits), output);
 }
 
 function renderUsage() {

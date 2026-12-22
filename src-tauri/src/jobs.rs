@@ -213,7 +213,8 @@ fn pump<R: Read + Send + 'static>(mut reader: R, output: Arc<Mutex<String>>) {
 }
 
 #[tauri::command]
-pub async fn job_start(cwd: String, command_line: String) -> Result<u32, String> {
+pub async fn job_start(app: tauri::AppHandle, cwd: String, command_line: String) -> Result<u32, String> {
+    use tauri::Emitter;
     tauri::async_runtime::spawn_blocking(move || {
         let mut child = powershell(&cwd)
             .args(["-Command", &command_line])
@@ -233,21 +234,23 @@ pub async fn job_start(cwd: String, command_line: String) -> Result<u32, String>
         let child = Arc::new(Mutex::new(child));
         let code = Arc::new(Mutex::new(None));
         let (waiter_child, waiter_code) = (child.clone(), code.clone());
+        let id = NEXT_JOB.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || loop {
             let status = waiter_child.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
             match status {
                 Ok(Some(s)) => {
                     *waiter_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.code());
+                    let _ = app.emit("job-finished", (id, s.code()));
                     break;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(200)),
                 Err(_) => {
                     *waiter_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+                    let _ = app.emit("job-finished", (id, None::<i32>));
                     break;
                 }
             }
         });
-        let id = NEXT_JOB.fetch_add(1, Ordering::SeqCst);
         JOBS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Job { command_line, output, child, code, stdin: Mutex::new(stdin) });
         Ok(id)
     })

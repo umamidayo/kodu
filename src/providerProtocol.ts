@@ -9,6 +9,28 @@ export interface ProviderResult {
   output?: number;
 }
 
+/** Codex attaches files to a single prompt. Associate them only with the
+ * latest user message, including any subsequent tool steps for that turn. */
+export function codexInput(messages: unknown) {
+  const images: string[] = [];
+  if (!Array.isArray(messages)) return { messages, images };
+  const latest = messages.findLastIndex(m => m?.role === "user");
+  const textOnly = messages.map((m, i) => {
+    if (!Array.isArray(m?.content)) return m;
+    const content = m.content.map((part: { type: string; image_url?: { url?: string } }) => {
+      if (part?.type !== "image_url") return part;
+      if (i !== latest) return { type: "text", text: "[Earlier image omitted]" };
+      const url = part.image_url?.url;
+      if (!url || !/^data:image\/(png|jpe?g|webp|gif);base64,/.test(url))
+        throw new Error("Attach PNG, JPEG, WebP or GIF images for Codex.");
+      images.push(url);
+      return { type: "text", text: "[Attached image " + images.length + "]" };
+    });
+    return { ...m, content };
+  });
+  return { messages: textOnly, images };
+}
+
 export function promptFor(messages: unknown, tools?: FunctionTool[], limit?: number) {
   const format = tools?.length
     ? 'You are the inference engine for Kodu. Respond only with a single JSON object. To answer use {"answer":"markdown text"}. To request Kodu tools use {"calls":[{"name":"read_file","arguments":{"path":"example.ts"}}]}. Use only tools in this list. Kodu will run them and send results on the next turn. Never invent a result.\n' + JSON.stringify(tools.map(t => t.function))

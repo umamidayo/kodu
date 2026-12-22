@@ -5,6 +5,8 @@ import { fs, join, dirname, normalize, relative, runShell } from "./api";
 import { state, bus } from "./state";
 import { h, icon, iconButton, clear, toast, debounce } from "./ui";
 import { openCustomTab, closeDiff } from "./editor";
+import { checkPreview, forgetPreviewSnapshot, type PreviewCommand } from "./previewChecks";
+export { setPreviewAttachmentHandler } from "./previewChecks";
 
 export interface PreviewLog {
   level: string;
@@ -38,6 +40,8 @@ let consoleEl: HTMLElement;
 let consoleBtn: HTMLButtonElement;
 let viewport: HTMLElement;
 let loadingEl: HTMLElement;
+let deviceSel: HTMLSelectElement;
+let revision = 0;
 
 const origin = () => (source && source.kind !== "external" ? `http://127.0.0.1:${source.port}` : "");
 
@@ -48,6 +52,8 @@ export function initPreview() {
     if (d.type === "nav") {
       // Only the top page's navigation updates the address bar.
       if (e.source === frame?.contentWindow) {
+        if (typeof d.url !== "string" || !d.url.startsWith(origin() + "/")) return;
+        revision++;
         currentUrl = d.url;
         title = d.title ?? "";
         renderAddress();
@@ -71,7 +77,7 @@ export function initPreview() {
 
 function build() {
   frame = h("iframe", { class: "preview-frame", allow: "clipboard-read; clipboard-write; fullscreen; geolocation; camera; microphone; autoplay" });
-  frame.addEventListener("load", () => loadingEl.classList.add("hidden"));
+  frame.addEventListener("load", () => { revision++; loadingEl.classList.add("hidden"); });
   address = h("input", { class: "preview-address", spellcheck: false, placeholder: "/ or http://localhost:5173" });
   address.addEventListener("keydown", (e) => {
     e.stopPropagation();
@@ -80,7 +86,7 @@ function build() {
   });
   originChip = h("span", { class: "preview-origin" });
   consoleBtn = h("button", { class: "icon-btn console-btn", title: "Console", onclick: () => { consoleOpen = !consoleOpen; unseenErrors = 0; renderConsole(); } }, icon("debug-console"));
-  const deviceSel = h("select", { class: "select", title: "Viewport width" }, ...DEVICES.map(([l, w]) => h("option", { value: String(w ?? ""), selected: w === device }, l)));
+  deviceSel = h("select", { class: "select", title: "Viewport width" }, ...DEVICES.map(([l, w]) => h("option", { value: String(w ?? ""), selected: w === device }, l)));
   deviceSel.addEventListener("change", () => { device = deviceSel.value ? Number(deviceSel.value) : null; applyDevice(); });
   consoleEl = h("div", { class: "preview-console hidden" });
   loadingEl = h("div", { class: "preview-loading hidden" }, icon("loading", "codicon-modifier-spin"));
@@ -92,6 +98,8 @@ function build() {
       iconButton("refresh", "Reload (Ctrl+R in preview)", () => reloadPreview(true)),
       h("div", { class: "preview-address-wrap" }, originChip, address),
       deviceSel,
+      iconButton("device-camera", "Review a local preview screenshot or attach to chat", () => manualCheck("screenshot")),
+      iconButton("list-tree", "Review the local page structure for chat", () => manualCheck("snapshot")),
       consoleBtn,
       iconButton("link-external", "Open in your browser", () => openExternal()),
       iconButton("close", "Close preview", () => closePreview())),
@@ -102,6 +110,7 @@ function build() {
 }
 
 function applyDevice() {
+  deviceSel.value = String(device ?? "");
   frame.style.width = device ? `${device}px` : "100%";
   viewport.classList.toggle("device", !!device);
 }
@@ -158,6 +167,8 @@ async function siteRoot(path: string): Promise<string> {
 }
 
 function load(url: string) {
+  forgetPreviewSnapshot();
+  revision++;
   loadingEl.classList.remove("hidden");
   frame.src = "about:blank";
   requestAnimationFrame(() => { frame.src = url; });
@@ -186,6 +197,7 @@ function show() {
 
 export function closePreview() {
   if (!el) return;
+  forgetPreviewSnapshot();
   frame.src = "about:blank";
   closing = true;
   closeDiff(TAB_ID);
@@ -248,6 +260,22 @@ function openExternal() {
 }
 
 // ---- For the AI agent ----
+
+function manualCheck(action: "screenshot" | "snapshot") {
+  void previewCheck({ action }, true).catch(error => toast(String(error), "error"));
+}
+
+export async function previewCheck(command: PreviewCommand, manual = false): Promise<string> {
+  if (!source || source.kind === "external" || !el || !currentUrl.startsWith(origin() + "/"))
+    throw Error("Open a local workspace page or localhost dev server in Preview first.");
+  const start = revision, original = source, root = state.root, startFrame = frame;
+  const current = () => revision === start && source === original && state.root === root && startFrame === frame && !!el;
+  return checkPreview(command, {
+    frame, viewport, origin: origin(), url: previewInfo().url, current,
+    resize(width) { device = width; applyDevice(); },
+    show,
+  }, manual);
+}
 
 export function previewInfo() {
   return { open: !!el && !!source, url: source?.kind === "proxy" ? source.upstream + displayUrl() : displayUrl(), title };

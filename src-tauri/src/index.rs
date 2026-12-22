@@ -14,6 +14,7 @@ const MAX_CHUNKS: usize = 30_000;
 
 #[derive(Clone, Serialize)]
 struct IndexProgress {
+    root: String,
     done: usize,
     total: usize,
     finished: bool,
@@ -146,11 +147,11 @@ pub async fn index_start(app: AppHandle, state: State<'_, IndexState>, root: Str
     state.running.store(false, Ordering::SeqCst);
     match res {
         Ok(stats) => {
-            let _ = app.emit("index-progress", IndexProgress { done: stats.0, total: stats.0, finished: true, error: None });
+            let _ = app.emit("index-progress", IndexProgress { root, done: stats.0, total: stats.0, finished: true, error: None });
             Ok(())
         }
         Err(e) => {
-            let _ = app.emit("index-progress", IndexProgress { done: 0, total: 0, finished: true, error: Some(e.clone()) });
+            let _ = app.emit("index-progress", IndexProgress { root, done: 0, total: 0, finished: true, error: Some(e.clone()) });
             Err(e)
         }
     }
@@ -240,7 +241,7 @@ async fn build_async(app: &AppHandle, state: &State<'_, IndexState>, root: &str,
             vectors.extend(v.iter().map(|x| ((*x).clamp(-1.0, 1.0) * 127.0).round() as i8));
         }
         done += batch.len();
-        let _ = app.emit("index-progress", IndexProgress { done, total, finished: false, error: None });
+        let _ = app.emit("index-progress", IndexProgress { root: root.to_owned(), done, total, finished: false, error: None });
     }
 
     store.chunks = chunks;
@@ -262,24 +263,40 @@ pub struct IndexHit {
 }
 
 #[tauri::command]
-pub async fn index_search(root: String, query: String, k: Option<usize>) -> Result<Vec<IndexHit>, String> {
-    search(&root, &query, k.unwrap_or(8)).await
+pub async fn index_search(root: String, query: String, k: Option<usize>, path: Option<String>) -> Result<Vec<IndexHit>, String> {
+    search(&root, &query, k.unwrap_or(8), path.as_deref()).await
 }
 
 /// Top-`k` chunks for `query` (also used by the `--mcp-index` server for Claude Code).
-pub async fn search(root: &str, query: &str, k: usize) -> Result<Vec<IndexHit>, String> {
+pub async fn search(root: &str, query: &str, k: usize, path: Option<&str>) -> Result<Vec<IndexHit>, String> {
+    let scope = crate::search::SearchScope::new(Path::new(root), path)
+        .map_err(|e| format!("Invalid search scope: {e}"))?;
     let file = index_file(root).ok_or("no config dir")?;
-    let bytes = std::fs::read(&file).map_err(|_| "Index not built. Use search_files instead.".to_string())?;
+    let bytes = std::fs::read(&file).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "Index not built. Use search_files instead.".to_string(),
+        _ => format!("Cannot read index: {e}"),
+    })?;
     let store: Store = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if store.dims == 0 || store.chunks.is_empty() {
         return Err("Index not built. Use search_files instead.".to_string());
     }
+    // Don't spend an embedding request if this file or directory isn't indexed.
+    if !store.chunks.iter().any(|c| scope.contains(Path::new(&c.path))) {
+        return Ok(Vec::new());
+    }
     let (qvecs, _) = crate::ai::embed_direct(&store.model, vec![query.to_string()]).await?;
     let q = qvecs.first().filter(|v| v.len() == store.dims)
         .ok_or("Embedding dimensions changed. Rebuild the index.")?;
+    ranked_hits(&store, &scope, q, k)
+}
+
+fn ranked_hits(store: &Store, scope: &crate::search::SearchScope, q: &[f32], k: usize) -> Result<Vec<IndexHit>, String> {
     let dims = store.dims;
     let mut scored: Vec<(f32, usize)> = Vec::with_capacity(store.chunks.len());
-    for (i, _) in store.chunks.iter().enumerate() {
+    for (i, chunk) in store.chunks.iter().enumerate() {
+        if !scope.contains(Path::new(&chunk.path)) {
+            continue;
+        }
         let from = i * dims;
         let to = from + dims;
         if to > store.vectors.len() {
@@ -293,12 +310,9 @@ pub async fn search(root: &str, query: &str, k: usize) -> Result<Vec<IndexHit>, 
     let mut out = Vec::with_capacity(k);
     for (score, i) in scored.into_iter().take(k) {
         let c = &store.chunks[i];
-        let mut p = PathBuf::from(root);
-        for seg in c.path.split('/') {
-            p.push(seg);
-        }
+        let p = scope.indexed_file(&c.path)?;
         let text = std::fs::read_to_string(&p)
-            .unwrap_or_default()
+            .map_err(|e| format!("Cannot read indexed file {}: {e}", c.path))?
             .lines()
             .skip(c.start.saturating_sub(1))
             .take(c.end - c.start + 1)
@@ -309,12 +323,28 @@ pub async fn search(root: &str, query: &str, k: usize) -> Result<Vec<IndexHit>, 
     Ok(out)
 }
 
-#[tauri::command]
-pub fn index_status(root: String) -> Result<IndexStatus, String> {
-    let file = index_file(&root).ok_or("no config dir")?;
-    let bytes = std::fs::read(file).map_err(|_| "Index not built.".to_string())?;
-    let store: Store = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+// The status bar needs counts only. Skip the vector data and chunk bodies,
+// including for indexes written by previous versions.
+fn status_from_bytes(bytes: &[u8]) -> Result<IndexStatus, String> {
+    #[derive(Deserialize)]
+    struct Counts {
+        model: String,
+        chunks: Vec<serde::de::IgnoredAny>,
+        manifest: HashMap<String, serde::de::IgnoredAny>,
+    }
+    let store: Counts = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     Ok(IndexStatus { chunks: store.chunks.len(), files: store.manifest.len(), model: store.model, building: false })
+}
+
+#[tauri::command]
+pub async fn index_status(root: String) -> Result<IndexStatus, String> {
+    let file = index_file(&root).ok_or("no config dir")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(file).map_err(|_| "Index not built.".to_string())?;
+        status_from_bytes(&bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -330,4 +360,43 @@ pub fn index_clear(root: String) -> Result<(), String> {
 #[tauri::command]
 pub fn index_cancel(state: State<'_, IndexState>) {
     state.cancelled.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::search::SearchScope;
+
+    #[test]
+    fn reads_counts_from_existing_index_format() {
+        let bytes = br#"{
+            "model": "ollama/test", "dims": 2,
+            "chunks": [{"path":"a","start":1,"end":60},{"path":"a","start":51,"end":61}],
+            "vectors": [-7,15,2,23], "manifest": {"a":[101,3000]}
+        }"#;
+        let status = status_from_bytes(bytes).unwrap();
+        assert_eq!((status.chunks, status.files), (2, 1));
+        assert_eq!(status.model, "ollama/test");
+        assert!(status_from_bytes(b"{}").is_err());
+    }
+
+    #[test]
+    fn scopes_before_ranking_and_never_returns_unrelated_hits() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let paths = ["src-other/unrelated.rs", "src/index.rs", "src/search.rs"];
+        let store = Store {
+            model: String::new(),
+            dims: 2,
+            chunks: paths.map(|path| Chunk { path: path.into(), start: 1, end: 1 }).to_vec(),
+            vectors: vec![127, 0, 127, 60, 0, 127],
+            manifest: HashMap::new(),
+        };
+        let find = |path| {
+            let scope = SearchScope::new(root, Some(path)).unwrap();
+            ranked_hits(&store, &scope, &[1.0, 0.0], 1).unwrap()
+        };
+        assert_eq!(find("src")[0].path, "src/index.rs");
+        assert_eq!(find(r"src\search.rs")[0].path, "src/search.rs");
+        assert!(find("Cargo.toml").is_empty());
+    }
 }

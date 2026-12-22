@@ -142,11 +142,13 @@ pub fn claude_run(app: AppHandle, id: String, custom: String, cwd: String, args:
     for (k, v) in env {
         cmd.env(k, v);
     }
-    run_cli(app, id, cmd, input)
+    run_cli(app, id, cmd, input, None)
 }
 
 /// Shared transport for one CLI request. Keep prompts off the process command line.
-pub(crate) fn run_cli(app: AppHandle, id: String, mut cmd: Command, input: String) -> Result<(), String> {
+pub(crate) fn run_cli(
+    app: AppHandle, id: String, mut cmd: Command, input: String, attachments: Option<tempfile::TempDir>,
+) -> Result<(), String> {
     hidden(&mut cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't start AI provider: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
@@ -174,6 +176,7 @@ pub(crate) fn run_cli(app: AppHandle, id: String, mut cmd: Command, input: Strin
         let _ = err_thread.join();
         let child = RUNS.lock().unwrap().remove(&id);
         let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
+        drop(attachments); // Also reached on cancellation when the process pipes close.
         let mut stderr = err_buf.lock().unwrap().clone();
         if stderr.len() > 4000 {
             stderr = stderr[stderr.ceil_char_boundary(stderr.len() - 4000)..].to_string();
@@ -313,7 +316,7 @@ pub fn mcp_index_server(root: &str) -> i32 {
                     "properties": {
                         "query": { "type": "string", "description": "What to look for, in natural language" },
                         "k": { "type": "integer", "description": "Max results (default 8, max 20)" },
-                        "path": { "type": "string", "description": "Optional sub-folder to limit results to" }
+                        "path": { "type": "string", "description": "Optional workspace-relative file or directory" }
                     },
                     "required": ["query"]
                 }
@@ -322,18 +325,15 @@ pub fn mcp_index_server(root: &str) -> i32 {
                 let args = &msg["params"]["arguments"];
                 let query = args["query"].as_str().unwrap_or("").to_string();
                 let k = args["k"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
-                let prefix = args["path"].as_str().unwrap_or("").trim_matches(['/', '.']).replace('\\', "/");
-                let res = tauri::async_runtime::block_on(crate::index::search(root, &query, if prefix.is_empty() { k } else { k * 4 }));
+                let res = tauri::async_runtime::block_on(crate::index::search(root, &query, k, args["path"].as_str()));
                 Ok(match res {
                     Ok(hits) => {
                         let text = hits
                             .iter()
-                            .filter(|h| prefix.is_empty() || h.path.starts_with(&prefix))
-                            .take(k)
                             .map(|h| format!("{}:{}-{} (score {:.2})\n```\n{}\n```", h.path, h.start, h.end, h.score, h.text))
                             .collect::<Vec<_>>()
                             .join("\n\n");
-                        json!({ "content": [{ "type": "text", "text": if text.is_empty() { "No results.".into() } else { text } }] })
+                        json!({ "content": [{ "type": "text", "text": if text.is_empty() { "No indexed chunks in this scope. Try Grep.".into() } else { text } }] })
                     }
                     Err(e) => json!({ "content": [{ "type": "text", "text": e.replace("search_files", "Grep") }], "isError": true }),
                 })

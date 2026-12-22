@@ -5,6 +5,7 @@ mod fs;
 mod git;
 mod index;
 mod jobs;
+mod development;
 mod mcp;
 mod preview;
 mod presence;
@@ -107,9 +108,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
             fs::read_file,
+            fs::read_checkpoint_file,
             fs::read_file_base64,
             fs::stat_path,
             fs::write_file,
+            fs::write_export,
             fs::create_dir,
             fs::copy_path,
             fs::rename_path,
@@ -140,6 +143,8 @@ pub fn run() {
             jobs::job_list,
             jobs::job_stop,
             jobs::job_write,
+            development::development_action,
+            development::stop_development_action,
             mcp::mcp_connect,
             mcp::mcp_call,
             mcp::mcp_disconnect,
@@ -159,6 +164,7 @@ pub fn run() {
             window::set_window_effect,
             preview::preview_serve,
             preview::preview_proxy,
+            preview::preview_capture,
             web::fetch_url,
             web::web_search,
             claude::claude_status,

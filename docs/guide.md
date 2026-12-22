@@ -33,15 +33,33 @@ If a turn is running, the request joins the queue. It leaves any unsent draft an
 - Kodu reads project instructions from `AGENTS.md`, `CLAUDE.md`, `.cursorrules` and `.kodu/rules.md`. Check these files when opening an unfamiliar project.
 - Each chat keeps its own history, task queue and checkpoints. Edit, remove or reorder queued prompts. Editing pauses the queue until you finish.
 - Close a tab with **×** or a middle-click. Closing the last tab hides chat. Reopen conversations from **… → Chat History**. The same menu contains **Compact Chat** and **Send Chat to CLI**.
-- The model selector applies to the active mode. **Auto** uses the CLI default. Names such as **Opus (alias)** can resolve to different versions. A reply shows the model ID reported by the provider when available. Hover over its heading to compare that ID with your selection.
+- The model selector applies to the active mode. **Auto** follows the CLI default. **Opus (auto)** lets Claude Code choose the Opus release. **Last** shows the version Claude most recently reported for that selection. Hover over a reply heading to compare the reported ID with your selection.
 - For CLI providers and Ollama, select **Choose model version…** to pick a recent version or enter an exact model ID. The Codex list includes suggestions from the installed CLI. Your account determines which IDs work. If a version is unavailable, you can retry once with the same provider’s default.
-- Click the usage indicator beside the model for details. Codex shows the lowest remaining percentage across its reported windows. Gemini displays the CLI report when available. Claude Code offers a shortcut to check `/usage`. Vercel shows the Gateway credit balance.
+- Click the usage indicator beside the model for details. Codex shows the lowest remaining percentage across its reported windows. Gemini displays the CLI report when available. For Claude, select **Check limits** to run `/usage` through your CLI. When the account and CLI return a structured report, Kodu displays remaining usage and reset times. Otherwise use **Open CLI**. Vercel shows the Gateway credit balance.
 - Hover over the context meter to see the estimated token count and compaction threshold. Kodu can summarize older turns as the conversation fills up.
-- Enable the optional codebase index and run **Index: Build / Update Codebase Index** for semantic search. Type `@codebase` in chat to attach matching passages.
+- Run **Index: Build / Update Codebase Index** for semantic search. With auto-update enabled, Kodu refreshes a local Ollama index on project open and updates the configured index after file changes. Remote indexing sends code to the selected provider. Type `@codebase` to attach matching passages. Agent searches can target a file or folder. When semantic search is unavailable, the agent can fall back to local text search for identifiers. Long file reads return consecutive pages and detect changes between reads.
+- Type `/memory` to save project decisions, open checks and assumptions on this device. Pin up to four workspace files to include refreshed excerpts in future turns, including any unsaved edits. Forgetting notes and unpinning files affects future requests. Existing chats retain their history.
+
+### Compare designs and share reports
+
+Try asking **Show three interactive mockups of a screenshot gallery in one chat card**. Click a variant or **Preview** to start it. HTML and React previews run in isolated frames with external resources blocked. Use **View code** to inspect the source and **Expand** to compare variants or earlier revisions side by side. **Annotate** lets you point to a spot in a preview and describe a change.
+
+**Use this design** attaches that revision to an editable draft. Review the draft and send it in Agent mode when you want the implementation. Previews stay in chat until you save a copy or ask for project edits. Designs over 60,000 characters need a shorter revision or a saved file for handoff.
+
+You can also ask for a downloadable Markdown, text, CSV or JSON report. Markdown and text cards offer local PDF and DOCX export. Ask for static SVG artwork to preview and revise vector designs, then save an SVG or PNG. A saved HTML file runs outside Kodu’s preview restrictions when opened directly.
 
 ### Review the result
 
-Use the review bar to inspect each file and accept or reject changes. Switch between inline and side-by-side views in the diff toolbar. **Restore** returns files to the checkpoint for that turn and truncates the conversation. Terminal command side effects fall outside checkpoints.
+Use the review bar to inspect each file and accept or reject changes. **Restore** lists the files affected by that message and later turns. Choose **View diff** to inspect a change, save or discard unsaved edits and confirm each conflict. A successful restore removes those turns. If a write fails, previously restored files stay restored and the chat keeps the checkpoints for a retry. Terminal command side effects fall outside checkpoints.
+
+Expand **Verification** to review commands, exits, recognized test counts, diagnostics and browser or desktop actions. Mark your own manual check separately. Kodu keeps up to 256 recent large tool outputs per workspace locally, with a 96,000-character limit per saved log. Use `/jobs` to check or stop background jobs during the current app session.
+
+### Inspect a preview, window or recording
+
+- In a local web preview, inspect page structure or capture the viewport. Kodu can request approval for snapshots, clicks, text entry, scrolling and screenshots at mobile, tablet or laptop widths. A screenshot stays local until you attach it to a draft and send it. Codex and Claude accept image attachments, as do Gateway models with vision support. Text snapshots also work with text-only providers.
+- On Windows, start a development build, type `/desktop` and choose its running executable inside this workspace. Select its window to inspect accessible controls or capture just that window. Each AI request needs approval, including invoking a control. Use **Stop** to interrupt the helper and **Disconnect** to end access. A control invocation alone cannot confirm that a global hotkey worked.
+- Use `/video` to select a local recording, sample playback timing or attach a paused frame. Media timestamps and playback drops describe the recording and playback environment. Measuring the game itself requires separate instrumentation.
+- Use `/dictate` for a single phrase with Windows speech recognition. Check the draft before sending. Use `/speak` to read the latest response with a local voice and repeat the command to stop. These commands depend on installed speech and language support.
 
 By default Kodu asks before running shell commands. Choose **Run**, **Skip** or **Always allow this**. Review saved command prefixes with **AI: Manage Command Allowlist…** in the command palette.
 

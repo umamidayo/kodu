@@ -1,6 +1,8 @@
 import type { ChatMessage, ToolCall } from "./ai";
 import { formatCost } from "./ai";
 import { h, icon } from "./ui";
+import { testStatus } from "./chatEvidence";
+export { testStatus };
 
 export type Tokens = { input: number; output: number; cached?: number };
 type Message = ChatMessage & { inherited?: boolean; tokens?: Tokens; subs?: Record<string, Message[]> };
@@ -17,25 +19,6 @@ function args(t: ToolCall) {
   try { return JSON.parse(t.function.arguments) ?? {}; } catch { return {}; }
 }
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
-const tests = /(?:^|[\s;&|])(?:pytest|jest|vitest|mocha|playwright\s+test|(?:npm|pnpm|yarn|bun|cargo|go|dotnet|deno)\s+(?:run\s+)?test|node\s+--test|python\s+-m\s+(?:pytest|unittest))\b/i;
-export function testStatus(messages: Message[], running: boolean) {
-  const results = new Map(messages.filter(m => m.role === "tool").map(m => [m.tool_call_id, m.content ?? ""]));
-  for (let i = messages.length - 1; i >= 0; i--) {
-    for (const call of [...messages[i].tool_calls ?? []].reverse()) {
-      if (!call?.function || !/^(run_command|shell_exec|Bash)$/i.test(call.function.name)) continue;
-      const command = String(args(call).command ?? "");
-      if (!tests.test(command)) continue;
-      const result = results.get(call.id);
-      const exit = result?.match(/^Exit code:\s*(-?\d+)/i);
-      const label = result === undefined ? (running ? "Pending" : "Unknown")
-        : /^The user declined|^Cancelled/.test(result) ? "Skipped"
-        : /^Error[: ]/.test(result) ? "Failed"
-        : exit ? (Number(exit[1]) === 0 ? "Passed" : "Failed") : "Unknown";
-      return { label, command };
-    }
-  }
-  return { label: "—", command: "No recognized test command in this session" };
-}
 
 export function activityUI(meter: HTMLElement, cost: HTMLElement, session: () => Session, busy: () => boolean) {
   const stat = (name: string) => h("span", { class: "usage-stat" }, icon(name), h("span"));

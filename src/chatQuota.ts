@@ -9,14 +9,10 @@ export function chatQuota(host: HTMLElement, currentModel: () => string, openCla
   const heading = h("strong");
   const detail = h("div", { class: "quota-detail", role: "status" });
   const stamp = h("span", { class: "muted" });
-  const action = h("button", { class: "btn small", onclick: () => {
-    if (backend(currentModel()) === "claude") {
-      close();
-      openClaude();
-    } else update(true);
-  } });
-  const panel = h("div", { class: "chat-popup quota-popup" }, heading, detail,
-    h("div", { class: "quota-footer" }, stamp, action));
+  const action = h("button", { class: "btn small", onclick: () => update(true) });
+  const open = h("button", { class: "btn small", onclick: () => { close(); openClaude(); } }, "Open CLI");
+  const footer = h("div", { class: "quota-footer" }, stamp, action);
+  const panel = h("div", { class: "chat-popup quota-popup" }, heading, detail, footer);
   const { group, close } = chatPopover(trigger, panel, () => update());
   let balance: Quota | undefined;
   let checkingBalance = false;
@@ -39,12 +35,15 @@ export function chatQuota(host: HTMLElement, currentModel: () => string, openCla
     if (blocked) {
       label = "Off";
       q = { detail: name + " is disabled in Settings → AI." };
-    } else if (provider === "codex" || provider === "gemini") {
-      const path = state.settings[providers[provider].path];
+    } else if (provider === "codex" || provider === "gemini" || provider === "claude") {
+      const path = state.settings[providers[provider].path] ?? "";
       q = cachedQuota(provider, path);
       refresh = true;
-      void readQuota(provider, path, force);
+      // Claude's print-mode /usage command is opt-in. Ordinary turns can also
+      // supply plan windows, so opening chat never needs to start Claude.
+      if (provider !== "claude" || force) void readQuota(provider, path, force);
       checking = checkingQuota(provider);
+      if (q?.warning) label = q.warning;
       if (q?.reset && q.reset - Date.now() < 2_147_483_647) {
         // Expire a stale percentage without launching a CLI on a timer.
         expiry = window.setTimeout(() => {
@@ -64,9 +63,6 @@ export function chatQuota(host: HTMLElement, currentModel: () => string, openCla
       }
       checking = checkingBalance;
       label = balance?.detail ?? "Balance";
-    } else if (provider === "claude") {
-      label = "/usage";
-      q = { detail: "Run /usage in the Claude Code tab to see plan limits and reset times." };
     } else {
       label = "Local";
       q = { detail: "Kodu has no account quota to report for this local model." };
@@ -77,13 +73,17 @@ export function chatQuota(host: HTMLElement, currentModel: () => string, openCla
       h("span", { style: "width:" + left + "%;background:var(--" + (left <= 10 ? "git-c" : left <= 25 ? "git-m" : "git-u") + ")" }));
     trigger.replaceChildren(bar, left === undefined ? label : percentLeft(left) + " left");
     heading.textContent = name + (provider === "gateway" ? " balance" : " usage");
-    detail.textContent = q?.detail ?? (checking ? "Checking…" : "Refresh to check your balance.");
+    detail.textContent = q?.detail ?? (checking ? "Checking…" : provider === "claude"
+      ? "Check limits runs Claude Code’s /usage command to read your plan limits and reset times."
+      : "Refresh to check your balance.");
     stamp.textContent = q?.checked ? "Checked " + new Date(q.checked).toLocaleTimeString() : "";
     trigger.title = [heading.textContent, detail.textContent, stamp.textContent].filter(Boolean).join("\n");
     trigger.setAttribute("aria-label", trigger.title);
-    action.hidden = !refresh && provider !== "claude";
+    if (provider === "claude" && left === undefined) footer.append(open);
+    else open.remove();
+    action.hidden = !refresh;
     action.disabled = checking;
-    action.textContent = provider === "claude" ? "Open Claude Code" : checking ? "Checking…" : "Refresh";
+    action.textContent = checking ? "Checking…" : provider === "claude" && !q ? "Check limits" : "Refresh";
   }
 
   bus.on("provider-quota", provider => {

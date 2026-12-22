@@ -57,6 +57,7 @@ function load(name, deps) {
 function fixture(responses, settings = {}) {
   const events = new Map();
   const calls = [];
+  const requests = [];
   const deps = {
     "./providers": providers, "./providerProtocol": protocol, "./state": { state: { settings } },
     "@tauri-apps/api/event": { listen: async (event, cb) => {
@@ -69,6 +70,7 @@ function fixture(responses, settings = {}) {
       if (cmd === "provider_login") throw Error("Login unavailable");
       if (cmd === "claude_cancel") return;
       assert.equal(cmd, "provider_run");
+      requests.push(opts);
       if (!responses) return;
       const emit = line => events.get("claude-line")({ payload: { id: opts.id, line } });
       for (const line of responses[opts.provider]) emit(line);
@@ -76,8 +78,35 @@ function fixture(responses, settings = {}) {
     } },
   };
   deps["./providerRequests"] = load("providerRequests", deps);
-  return { ...load("ai", deps), events, calls };
+  return { ...load("ai", deps), events, calls, requests };
 }
+
+test("Codex uploads only this turn's images outside the prompt, including after tools", async () => {
+  const { streamChat, requests } = fixture({ codex: [
+    '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+  ] });
+  const image = url => ({ type: "image_url", image_url: { url } });
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const jpg = "data:image/jpeg;base64,/9j/";
+  const messages = [
+    { role: "user", content: [image("data:image/png;base64,EARLIER")] },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: [{ type: "text", text: "inspect" }, image(png), image(jpg)] },
+    { role: "tool", content: "step" }
+  ];
+  const body = { model: defaultModel("codex"), messages };
+  await streamChat(body, () => {});
+  assert.deepEqual(requests[0].images, [png, jpg]);
+  assert.doesNotMatch(requests[0].prompt, /base64|EARLIER/);
+  assert.match(requests[0].prompt, /inspect.*Attached image 2/);
+  assert.equal(messages[2].content[1].image_url.url, png);
+  messages.push({ role: "user", content: "next" });
+  await streamChat(body, () => {});
+  assert.deepEqual(requests[1].images, []);
+  messages.push({ role: "user", content: [image("file:///private.png")] });
+  await assert.rejects(streamChat(body, () => {}), /Attach PNG/);
+  assert.equal(requests.length, 2);
+});
 
 test("chat receives Codex tool calls and usage, one-off requests use their own provider", async () => {
   const { streamChat, complete, calls, events } = fixture({
@@ -179,6 +208,35 @@ test("quota checks share work, support refresh and ignore late results from prev
   assert.equal((await refresh).remaining, undefined);
 });
 
+test("Claude limits require explicit refresh, respect active rows and never parse prose", async () => {
+  const calls = [];
+  const limits = [
+    { kind: "session", percent: 20, is_active: true },
+    { kind: "weekly_all", percent: 40 },
+    { kind: "weekly_scoped", percent: 99, scope: { model: { display_name: "Opus" } } },
+    { kind: "session", percent: 90, resets_at: "2001-01-01T00:00:00Z" },
+  ];
+  const q = quotaFixture(async (cmd, opts) => { calls.push([cmd, opts]); return { limits }; });
+  assert.equal((await q.readQuota("claude", "")).remaining, undefined);
+  assert.equal(calls.length, 0);
+  const report = await q.readQuota("claude", "", true);
+  assert.equal(report.remaining, 80);
+  assert.match(report.detail, /Opus · 1% remaining/);
+  assert.doesNotMatch(report.detail, /10% remaining/);
+  assert.equal((await q.readQuota("claude", "")).remaining, 80);
+  assert.deepEqual(calls, [["provider_limits", { provider: "claude", custom: "" }]]);
+  q.recordClaudeLimits("", { message: { content: "44% used" } });
+  assert.equal(q.cachedQuota("claude", "").remaining, 80);
+  q.recordClaudeLimits("", { rate_limits: { five_hour: { used_percentage: 45 }, seven_day: { used_percentage: 61 } } });
+  assert.equal(q.cachedQuota("claude", "").remaining, 39);
+  q.recordClaudeLimits("", { rate_limit_info: { status: "allowed_warning" } });
+  assert.equal(q.cachedQuota("claude", "").warning, "Near limit");
+  q.recordClaudeLimits("", { rate_limit_info: { status: "allowed" } });
+  assert.equal(q.cachedQuota("claude", "").warning, undefined);
+  assert.equal(q.cachedQuota("claude", "other"), undefined);
+  assert.equal(calls.length, 1);
+});
+
 test("CLI responses preserve explicit model IDs without guessing from aliases", async () => {
   const { streamChat } = fixture({ codex: [
     '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}',
@@ -199,6 +257,8 @@ test("plan login still checks Claude while bypassing saved Headroom routing", as
   assert.deepEqual(calls, ["provider_login"]);
   const proxyCalls = [];
   const claude = load("claudeCode", {
+    "./providerQuota": {},
+    "./indexer": {},
     "./state": { state: { settings } }, "./api": {}, "./ui": {}, "./providerRequests": {},
     "@tauri-apps/api/event": {}, "@tauri-apps/api/core": { invoke: async cmd => proxyCalls.push(cmd) }
   });
@@ -216,13 +276,25 @@ test("pinning a version keeps provider and mode, including when using an inherit
   const picker = load("modelPicker", {
     "./state": { state: { settings }, store: { get: (k, v) => data.get(k) ?? v, set: (k, v) => data.set(k, v) },
       updateSetting: async (key, value) => { settings[key] = value; } },
-    "./providers": providers, "./claudeCode": { CLAUDE_MODELS: [] }, "./ui": {}, "./ai": {},
+    "./providers": providers, "./claudeCode": {
+      CLAUDE_MODELS: [{ id: "claude-code/opus" }], claudeModelName: () => "Claude Code · Opus"
+    }, "./ui": {}, "./ai": {},
     "./palette": { pick: async search => search(query)[0] },
     "@tauri-apps/api/core": { invoke: async cmd => { assert.equal(cmd, "codex_models"); return ["example-1"]; } }
   });
   await picker.chooseVersion("plan");
   assert.equal(settings["ai.planModel"], "claude-code/claude-opus-exact");
   assert.equal(settings["ai.chatModel"], "claude-code/opus");
+  assert.equal(picker.shortName("claude-code/opus"), "Claude Code · Opus (auto)");
+  assert.equal(picker.shortName("claude-code/claude-opus-exact"), "claude-opus-exact");
+  assert.equal(picker.lastClaudeVersion("claude-code/opus"), undefined);
+  picker.rememberVersion("claude-code/opus", "opus");
+  assert.equal(picker.lastClaudeVersion("claude-code/opus"), undefined);
+  picker.rememberVersion("claude-code/opus", "claude-opus-reported");
+  assert.equal(picker.lastClaudeVersion("claude-code/opus"), "claude-opus-reported");
+  assert.equal(picker.lastClaudeVersion("claude-code/sonnet"), undefined);
+  settings["claudeCode.path"] = "other";
+  assert.equal(picker.lastClaudeVersion("claude-code/opus"), undefined);
   query = "codex-cli/example-1";
   await picker.chooseVersion("ask");
   assert.equal(settings["ai.askModel"], "codex-cli/example-1");
@@ -234,7 +306,12 @@ test("pinning a version keeps provider and mode, including when using an inherit
 
 test("a Claude reply retains the selected alias and the model returned by the assistant", async () => {
   const events = new Map();
+  const limits = [];
+  let reported = "claude-opus-exact";
+  const modelUsage = { "claude-opus-other": {} };
   const claude = load("claudeCode", {
+    "./providerQuota": { recordClaudeLimits: (_, e) => limits.push(e.rate_limit_info.status) },
+    "./indexer": {},
     "./state": { state: { settings: {} } }, "./ui": {}, "./providerRequests": { checkLogin: async () => {} },
     "./api": { fs: { configDir: async () => "mock", createDir: async () => {}, writeFile: async () => {} },
       join: (...parts) => parts.join("/") },
@@ -247,15 +324,25 @@ test("a Claude reply retains the selected alias and the model returned by the as
       const id = opts.id;
       for (const e of [
         { type: "system", subtype: "init", session_id: "s", model: "opus" },
-        { type: "assistant", message: { id: "msg", model: "claude-opus-exact", content: [{ type: "text", text: "ok" }] } },
-        { type: "result", subtype: "success" }
+        { type: "rate_limit_event", rate_limit_info: { status: "allowed" } },
+        { type: "rate_limit_event", parent_tool_use_id: "nested", rate_limit_info: { status: "rejected" } },
+        { type: "assistant", message: { id: "msg", model: reported, content: [{ type: "text", text: "ok" }] } },
+        { type: "result", subtype: "success", modelUsage }
       ]) events.get("claude-line")({ payload: { id, line: JSON.stringify(e) } });
       events.get("claude-exit")({ payload: { id, code: 0, stderr: "" } });
     } }
   });
   const msgs = [];
-  await claude.runClaudeTurn({ root: "mock", mode: "agent", model: "claude-code/opus", text: "hello", msgs,
-    signal: new AbortController().signal, render() {}, onSession() {} });
+  const request = { root: "mock", mode: "agent", model: "claude-code/opus", text: "hello", msgs,
+    signal: new AbortController().signal, render() {}, onSession() {} };
+  await claude.runClaudeTurn(request);
   assert.equal(msgs[0].replyModel, "claude-code/opus");
   assert.equal(msgs[0].reportedModel, "claude-opus-exact");
+  assert.deepEqual(limits, ["allowed"]);
+  reported = "opus";
+  await claude.runClaudeTurn(request);
+  assert.equal(msgs[1].reportedModel, "claude-opus-other");
+  modelUsage["claude-haiku-helper"] = {};
+  await claude.runClaudeTurn(request);
+  assert.equal(msgs[2].reportedModel, undefined);
 });

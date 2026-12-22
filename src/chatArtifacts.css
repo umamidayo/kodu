@@ -1,0 +1,21 @@
+.design-card { margin: 8px 0; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-side); overflow: hidden; }
+.design-tabs, .design-tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 7px 9px; }
+.design-tabs { background: var(--bg-input); border-bottom: 1px solid var(--border); }
+.design-tabs button, .design-tools button { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.design-tools select { min-height: 24px; max-width: 55%; color: var(--fg); background: var(--bg-input); border: 1px solid var(--border); border-radius: 5px; }
+.design-stage { display: flex; background: var(--bg); min-height: 0; gap: 1px; }
+.design-stage > span { padding: 14px; opacity: .75; font-size: 12px; }
+.design-pane { flex: 1; min-width: 0; height: 320px; overflow: auto; background: var(--bg-input); position: relative; }
+.design-annotation { position: absolute; inset: 0; z-index: 1; cursor: crosshair; color: white; font-weight: 600; text-shadow: 0 1px 3px #000; border: 2px dashed var(--accent); background: #121b373d; }
+.design-pane > iframe { width: 100%; height: 100%; border: 0; display: block; background: white; }
+.design-pane > img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.design-pane > pre { margin: 0; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono,monospace); }
+.design-modal { width: 94vw; height: 92vh; background: transparent; color: var(--fg); padding: 0; border: 0; }
+.design-modal::backdrop { background: #080a10aa; }
+.design-card.is-expanded { height: 100%; margin: 0; display: flex; flex-direction: column; }
+.is-expanded .design-stage { flex: 1; }
+.is-expanded .design-pane { height: 100%; }
+.design-download { display: flex; align-items: center; gap: 6px; margin-block: 6px; max-width: 100%; overflow-wrap: anywhere; }
+.development-action { position: fixed; z-index: 95; bottom: 82px; left: 50%; transform: translateX(-50%); padding: 8px 12px; border-radius: 10px; color: var(--fg); background: var(--bg-popup); border: 1px solid var(--accent); box-shadow: var(--shadow); display: flex; align-items: center; gap: 8px; }
+.development-action.connected { bottom: 30px; }
+.development-action span { max-width: 35vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

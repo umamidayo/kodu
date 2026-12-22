@@ -13,17 +13,17 @@ import { initExplorer, setRoot as setExplorerRoot, reveal } from "./explorer";
 import { initSearch, focusSearch } from "./search";
 import { initGit, refreshGit, gitState, commit, sync, checkoutBranch, generateMessage, focusCommitInput } from "./git";
 import { initTerminal, onPanelShown, newTerminal, killAllTerminals, shellProfiles } from "./terminal";
-import { initAgent, focusChat, newChat, onRootChanged, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI, queueProblemFix } from "./agent";
+import { initAgent, focusChat, newChat, onRootChanged, cancelWorkspaceRuns, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI, queueProblemFix } from "./agent";
 import { initPreview, openPreview, reloadPreview, closePreview } from "./preview";
 import { openMarkdownPreview, isMarkdown } from "./mdPreview";
 import { shortName } from "./modelPicker";
 import { initAutocomplete, inlineEdit, autocompleteStatus } from "./aiEditor";
 import { initProblemFixes, showProblems, type FixProblem } from "./problems";
 import { initMergeConflicts } from "./mergeConflicts";
-import { buildIndex, clearIndex, indexStatus, indexProgress, initIndexer } from "./indexer";
+import { buildIndex, cancelIndex, clearIndex, indexStatus, indexProgress, initIndexer, invalidateIndexStatus } from "./indexer";
 import { initPresence } from "./presence";
 import { initNavigation, goBack, goForward } from "./navigation";
-import { indentLabel, eolLabel, languageLabel, pickIndentation, pickEol, pickLanguage } from "./editorStatus";
+import { initEditorStatus, indentLabel, eolLabel, languageLabel, pickIndentation, pickEol, pickLanguage } from "./editorStatus";
 import { initUpdates, checkForUpdates, showPatchNotes } from "./updates";
 import { initOnboarding, showGetStarted } from "./onboarding";
 import { initStallLog } from "./stallLog";
@@ -134,7 +134,7 @@ const sbLang = h("button", { class: "sb-item", title: "Language mode (click to c
 const sbAuto = h("button", { class: "sb-item", onclick: () => toggleAutocomplete() });
 const sbModel = h("button", { class: "sb-item", title: "Model for the current chat mode (click to compare and change)", onclick: () => selectModel() });
 const sbCost = h("button", { class: "sb-item", title: "AI spend this session / Vercel AI Gateway credit balance", onclick: () => refreshCredits(true) });
-const sbIndex = h("button", { class: "sb-item hidden", title: "Codebase index (semantic search for the agent)", onclick: () => runCommand("index.menu") });
+const sbIndex = h("button", { class: "sb-item hidden", title: "Codebase index (semantic search for the agent)", onclick: () => indexProgress() ? cancelIndex() : runCommand("index.menu") });
 const sbAllowAll = h("button", { class: "sb-item", title: "Agent command approvals: click to toggle auto-approve for this session (the agent runs commands without asking)", onclick: () => { setSessionAllowAll(!isSessionAllowAll()); renderStatus(); if (isSessionAllowAll()) toast("Agent commands will run without approval this session.", "info", 3000); } });
 const sbBoot = h("span", { class: "sb-item muted" });
 statusbar.append(sbBranch, sbSync, sbProblems, h("span", { class: "spacer" }), sbBoot, sbPos, sbIndent, sbEol, sbLang, sbAuto, sbModel, sbIndex, sbAllowAll, sbCost);
@@ -147,63 +147,38 @@ async function refreshCredits(notify = false) {
   if (notify && credits) toast(`Vercel AI Gateway balance: $${credits.balance.toFixed(2)} (used $${credits.used.toFixed(2)} total). This session: ${formatCost(getSessionCost())}.`);
 }
 
-function renderStatus() {
+function renderGitStatus() {
   const repo = gitState.isRepo;
   sbBranch.classList.toggle("hidden", !repo);
   sbBranch.replaceChildren(icon("git-branch"), ` ${gitState.branch}`);
   sbSync.classList.toggle("hidden", !repo || !gitState.upstream);
   sbSync.replaceChildren(icon("sync"), gitState.behind || gitState.ahead ? ` ${gitState.behind}↓ ${gitState.ahead}↑` : "");
   const badge = activity.querySelector(".act-badge") as HTMLElement;
-  const n = gitState.staged.length + gitState.unstaged.length + gitState.conflicts.length;
+  const n = repo ? gitState.staged.length + gitState.unstaged.length + gitState.conflicts.length : 0;
   badge.textContent = n > 99 ? "99+" : String(n);
   badge.classList.toggle("hidden", !n);
+}
 
-  const markers = ed.monaco.editor.getModelMarkers({});
-  const errors = markers.filter((m) => m.severity === ed.monaco.MarkerSeverity.Error).length;
-  const warnings = markers.filter((m) => m.severity === ed.monaco.MarkerSeverity.Warning).length;
-  sbProblems.replaceChildren(icon("error"), ` ${errors} `, icon("warning"), ` ${warnings}`);
-
+function renderEditorStatus() {
   const af = ed.activeFile();
-  sbPos.classList.toggle("hidden", !af);
-  for (const el of [sbLang, sbIndent, sbEol]) el.classList.toggle("hidden", !af);
+  for (const el of [sbPos, sbLang, sbIndent, sbEol]) el.classList.toggle("hidden", !af);
   if (af) {
-    const p = ed.editor.getPosition();
-    const sel = ed.editor.getSelection();
-    const selLen = sel && !sel.isEmpty() ? af.model.getValueLengthInRange(sel) : 0;
-    sbPos.textContent = `Ln ${p?.lineNumber ?? 1}, Col ${p?.column ?? 1}${selLen ? ` (${selLen} selected)` : ""}`;
     sbLang.textContent = languageLabel(af.path, af.model);
     sbIndent.textContent = indentLabel(af.model);
     sbEol.textContent = eolLabel(af.model);
   }
+}
+
+function renderStatus() {
+  renderEditorStatus();
   sbAllowAll.replaceChildren(icon(isSessionAllowAll() ? "check-all" : "shield"), isSessionAllowAll() ? " Auto" : " Approve");
   sbAllowAll.classList.toggle("sb-on", isSessionAllowAll());
-    const st = autocompleteStatus();
+  const st = autocompleteStatus();
   sbAuto.replaceChildren(icon(st === "loading" ? "loading" : state.settings["ai.autocomplete"] ? "sparkle-filled" : "sparkle", st === "loading" ? "codicon-modifier-spin" : ""), state.settings["ai.autocomplete"] ? " Tab" : " Tab off");  sbAuto.title = `AI autocomplete ${state.settings["ai.autocomplete"] ? "on" : "off"} (${state.settings["ai.autocompleteModel"]}) — click to toggle${st === "error" ? "\nLast request failed" : ""}`;
   sbAuto.classList.toggle("warn", st === "error");
   sbModel.replaceChildren(icon("hubot"), ` ${shortName(currentChatModel())}`);
   sbCost.classList.toggle("hidden", !state.settings["ai.gatewayEnabled"]);
   sbCost.replaceChildren(icon("credit-card"), ` Vercel ${formatCost(getSessionCost())}${credits ? ` · $${credits.balance.toFixed(2)} left` : ""}`);
-  renderIndexStatus();
-}
-
-function renderIndexStatus() {
-  const prog = indexProgress();
-  sbIndex.classList.toggle("hidden", !state.root);
-  if (!state.root) return;
-  if (prog && !prog.finished) {
-    sbIndex.replaceChildren(icon("database", "codicon-modifier-spin"), ` Indexing ${prog.total ? `${Math.min(prog.done, prog.total)}/${prog.total}` : "…"}`);
-    sbIndex.title = "Building the codebase index (click to cancel)";
-    return;
-  }
-  void indexStatus().then((s) => {
-    if (!s) {
-      sbIndex.replaceChildren(icon("database"), " Index off");
-      sbIndex.title = "No codebase index — run \"Index: Build\" to embed the workspace for semantic search";
-      return;
-    }
-    sbIndex.replaceChildren(icon("database"), ` ${s.chunks}`);
-    sbIndex.title = `Codebase index: ${s.chunks} chunks over ${s.files} files (${s.model})`;
-  });
 }
 
 // ---------------- Workspace ----------------
@@ -217,7 +192,9 @@ async function openRoot(path: string) {
   }
   if (ed.hasDirtyFiles() && !(await confirmBox("You have unsaved changes. Switch folders anyway? Unsaved changes will be lost.", "Discard & Switch", true))) return;
   ed.persistSession();
+  cancelWorkspaceRuns();
   state.root = path;
+  invalidateIndexStatus();
   store.set("lastRoot", path);
   store.set("recent", [path, ...store.get<string[]>("recent", []).filter((r) => !samePath(r, path))].slice(0, 12));
   invalidateFileCache();
@@ -225,6 +202,7 @@ async function openRoot(path: string) {
   await setExplorerRoot(path);
   await ed.restoreSession();
   onRootChanged();
+  bus.emit("workspace-ready");
   void invoke("watch_root", { root: path }).catch((e) => console.warn("watch failed", e));
   void refreshGit();
   await killAllTerminals();
@@ -249,12 +227,15 @@ async function openFolderDialog() {
 async function closeFolder() {
   if (ed.hasDirtyFiles() && !(await confirmBox("You have unsaved changes. Close the folder anyway?", "Discard & Close", true))) return;
   ed.persistSession();
+  cancelWorkspaceRuns();
   state.root = null;
+  invalidateIndexStatus();
   store.set("lastRoot", null);
   await ed.resetForNewRoot();
   await setExplorerRoot(null);
   onRootChanged();
-  void refreshGit();
+  await refreshGit();
+  renderGitStatus();
 }
 
 async function openSettings() {
@@ -581,10 +562,8 @@ bus.on("open-root", (p) => void openRoot(p as string));
 bus.on("show-view", (v) => showView(v as View));
 bus.on("toggle-panel", (v) => togglePanel(v as boolean | undefined));
 bus.on("toggle-chat", (v) => toggleChat(v as boolean | undefined));
-bus.on("git-branch", renderStatus);
-bus.on("cursor", renderStatus);
-bus.on("selection", renderStatus);
-bus.on("active-editor", renderStatus);
+bus.on("git-branch", renderGitStatus);
+bus.on("active-editor", renderEditorStatus);
 let appliedEffect = "";
 bus.on("settings", () => {
   applyTheme();
@@ -607,6 +586,10 @@ async function boot() {
   initGit(views.git);
   initTerminal(panel);
   initAgent(chat);
+  void listen<[number, number | null]>("job-finished", ({ payload: [id, code] }) => {
+    toast("Background job " + id + " exited · " + (code ?? "unknown status"), code === 0 ? "success" : "error", 7000,
+      { label: "View jobs", run: () => void import("./chatJobs").then(m => m.showJobs()) });
+  });
   initProblemFixes(fixProblem);
   initAutocomplete();
   initPreview();
@@ -618,7 +601,8 @@ async function boot() {
   initStallLog();
   initUpdates();
   applyLayout();
-  ed.monaco.editor.onDidChangeMarkers(() => renderStatus());
+  initEditorStatus(sbPos, sbProblems, sbIndex);
+  renderGitStatus();
 
   // Combine queued watcher events on resume without delaying continuous writes indefinitely.
   const pendingPaths = new Set<string>();

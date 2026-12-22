@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::State;
 
-const INJECT: &str = r#"<script data-kodu-preview>(function(){if(window.__koduPreview)return;window.__koduPreview=1;
+const INJECT: &str = concat!(r#"<script data-kodu-preview>(function(){if(window.__koduPreview)return;window.__koduPreview=1;
 var post=function(m){try{m.__kodu=1;m.url=location.href;top.postMessage(m,"*")}catch(e){}};
 var fmt=function(a){try{if(a instanceof Error)return a.stack||String(a);if(typeof a==="object"&&a!==null)return JSON.stringify(a);return String(a)}catch(e){return String(a)}};
 ["log","info","warn","error","debug"].forEach(function(l){var o=console[l];console[l]=function(){post({type:"log",level:l,text:Array.prototype.map.call(arguments,fmt).join(" ")});return o.apply(console,arguments)}});
@@ -19,11 +19,66 @@ var nav=function(){post({type:"nav",title:document.title})};
 ["pushState","replaceState"].forEach(function(k){var o=history[k];history[k]=function(){var r=o.apply(this,arguments);nav();return r}});
 addEventListener("popstate",nav);addEventListener("hashchange",nav);addEventListener("load",nav);nav();
 addEventListener("message",function(e){var d=e.data;if(!d||!d.__koduCmd)return;if(d.__koduCmd==="back")history.back();if(d.__koduCmd==="forward")history.forward()});
-})();</script>"#;
+"#, include_str!("preview-check.js"), "})();</script>");
 
 #[derive(Default)]
 pub struct PreviewState {
     servers: Mutex<HashMap<String, u16>>,
+}
+
+// The UI briefly presents the local iframe in the top layer at (0, 0).
+// Never expose an arbitrary protocol method, expression, URL or desktop capture.
+#[tauri::command]
+pub async fn preview_capture(
+    window: tauri::WebviewWindow,
+    state: State<'_, PreviewState>,
+    port: u16,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    if window.label() != "main"
+        || !(1..=1600).contains(&width)
+        || !(1..=1200).contains(&height)
+        || !state.servers.lock().unwrap().values().any(|&p| p == port)
+    {
+        return Err("Invalid preview capture".into());
+    }
+    #[cfg(not(windows))]
+    return Err("Preview capture requires Windows WebView2".into());
+
+    #[cfg(windows)]
+    {
+        use webview2_com::{CallDevToolsProtocolMethodCompletedHandler as Callback, CoTaskMemPWSTR};
+        let params = serde_json::json!({
+            "format": "jpeg", "quality": 82, "captureBeyondViewport": false,
+            "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}
+        }).to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Tauri runs this closure on the WebView2 UI thread. The callback must
+        // complete asynchronously so the same thread can process browser events.
+        window.with_webview(move |view| unsafe {
+            let method = CoTaskMemPWSTR::from("Page.captureScreenshot");
+            let args = CoTaskMemPWSTR::from(params.as_str());
+            let done = tx.clone();
+            let handler = Callback::create(Box::new(move |result, json| {
+                let _ = done.send(result.map(|_| json).map_err(|e| e.to_string()));
+                Ok(())
+            }));
+            let called = view.controller().CoreWebView2().and_then(|webview| {
+                webview.CallDevToolsProtocolMethod(
+                    *method.as_ref().as_pcwstr(), *args.as_ref().as_pcwstr(), &handler,
+                )
+            });
+            if let Err(err) = called { let _ = tx.send(Err(err.to_string())); }
+        }).map_err(|e| e.to_string())?;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await.map_err(|_| "Preview capture timed out")?.ok_or("Preview capture unavailable")??;
+        if response.len() > 2_000_000 { return Err("Capture too large. Try a narrower viewport.".into()); }
+        #[derive(serde::Deserialize)]
+        struct Capture { data: String }
+        let capture: Capture = serde_json::from_str(&response).map_err(|_| "No screenshot available")?;
+        Ok(capture.data)
+    }
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

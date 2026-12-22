@@ -188,13 +188,20 @@ export async function getFileContent(path: string): Promise<string> {
 }
 
 /** Writes new contents to disk and to the open model (undoable), keeping them in sync. */
-export async function setFileContent(path: string, content: string) {
+export async function setFileContent(path: string, content: string, restoring = false) {
   const e = files.get(key(path));
+  // A failed restore must leave an open, clean editor clean so the user can retry.
+  if (restoring) {
+    const version = e?.model.getVersionId();
+    await fs.writeFile(path, content);
+    if (!e || files.get(key(path)) !== e) return;
+    if (e.model.getVersionId() !== version) throw new Error("The editor changed while restoring " + path);
+  }
   if (e) {
     if (e.model.getValue() !== content) {
       e.model.pushEditOperations([], [{ range: e.model.getFullModelRange(), text: content }], () => null);
     }
-    await fs.writeFile(path, e.model.getValue());
+    if (!restoring) await fs.writeFile(path, e.model.getValue());
     e.savedVersion = e.model.getAlternativeVersionId();
     e.deleted = false;
     renderTabs();

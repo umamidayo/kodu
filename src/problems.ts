@@ -58,17 +58,13 @@ export function openProblems(): Problem[] {
 export async function fileProblems(path: string, waitMs = 1600): Promise<Problem[]> {
   const lang = langFor(path);
   if (!lang || !WORKER_LANGS.has(lang)) return [];
-  let text: string;
-  try {
-    text = await getFileContent(path);
-  } catch {
-    return [];
-  }
+  const text = await getFileContent(path);
+  const displayPath = state.root ? relative(state.root, path) : path;
   // Reuse the open model when we can; its markers are already up to date.
   const existing = monaco.editor.getModel(monaco.Uri.file(path));
   const temp = existing ? null : monaco.editor.createModel(text, lang, monaco.Uri.file(path));
   try {
-    if (existing) return openProblems().filter((p) => samePath(p, path));
+    if (existing) return openProblems().filter((p) => samePath(p, displayPath));
     const before = monaco.editor.getModelMarkers({}).filter((m) => sameResource(m, path)).length;
     // The worker computes diagnostics asynchronously; poll until they appear or time out.
     const deadline = Date.now() + waitMs;
@@ -77,7 +73,7 @@ export async function fileProblems(path: string, waitMs = 1600): Promise<Problem
       const now = monaco.editor.getModelMarkers({}).filter((m) => sameResource(m, path)).length;
       if (now > 0 || (now === 0 && before > 0)) break;
     }
-    return openProblems().filter((p) => samePath(p, path));
+    return openProblems().filter((p) => samePath(p, displayPath));
   } finally {
     temp?.dispose();
   }
@@ -101,11 +97,12 @@ export function formatProblems(list: Problem[], max = 50): string {
 /** Tool implementation: one file, or the whole workspace. */
 export async function getProblems(a: { path?: string; severity?: string }): Promise<string> {
   if (a.path) {
+    if (!langFor(a.path)) return "Diagnostics unavailable for this file type.";
     const list = filterSev(await fileProblems(a.path), a.severity);
     return list.length ? formatProblems(list) : `No problems found in ${a.path}.`;
   }
   const list = filterSev(openProblems(), a.severity);
-  if (!list.length) return "No problems found in the workspace.";
+  if (!list.length) return "No problems found in open files.";
   return formatProblems(list, 30);
 }
 

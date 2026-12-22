@@ -2215,8 +2215,9 @@ dependencies = [
 
 [[package]]
 name = "kodu"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
+ "base64 0.23.1",
  "dirs",
  "discord-rich-presence",
  "futures-util",
@@ -2234,7 +2235,9 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "tempfile",
  "tokio",
+ "webview2-com",
  "window-vibrancy",
  "windows-sys 0.61.2",
 ]

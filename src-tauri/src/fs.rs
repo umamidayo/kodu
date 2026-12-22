@@ -47,6 +47,66 @@ pub fn read_file(path: String) -> Result<String, String> {
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
+/// A checkpoint can target a missing file, but must never treat a failed read
+/// as a deletion, follow a junction outside the workspace, or remove a folder.
+#[tauri::command]
+pub fn read_checkpoint_file(root: String, path: String) -> Result<Option<String>, String> {
+    use std::io::ErrorKind;
+    use std::path::Component;
+    let target = Path::new(&path);
+    let workspace = Path::new(&root);
+    let outside = "Checkpoint path is outside this workspace";
+    if !workspace.is_absolute()
+        || !target.starts_with(workspace)
+        || target.components().any(|c| c == Component::ParentDir)
+    {
+        return Err(outside.into());
+    }
+    let base = workspace.canonicalize().map_err(|e| e.to_string())?;
+    // A deleted directory can mean the parent of the file is also gone.
+    for ancestor in target.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+            Ok(meta) => {
+                if !ancestor.canonicalize().map_err(|e| e.to_string())?.starts_with(&base) {
+                    return Err(outside.into());
+                }
+                if ancestor != target {
+                    return Ok(None);
+                }
+                if !meta.is_file() {
+                    return Err("Checkpoint target must be a regular file".into());
+                }
+                return read_file(path.clone()).map(Some);
+            }
+        }
+    }
+    Err(outside.into())
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::read_checkpoint_file;
+
+    #[test]
+    fn checkpoint_reads_distinguish_missing_files_from_unsafe_or_unreadable_targets() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let read = |name: &str| {
+            read_checkpoint_file(
+                root.to_string_lossy().into_owned(),
+                root.join(name).to_string_lossy().into_owned(),
+            )
+        };
+        assert!(read("Cargo.toml").unwrap().unwrap().contains("[package]"));
+        assert_eq!(read("nonexistent-kodu-dir/absent.txt").unwrap(), None);
+        assert!(read("../package.json").is_err());
+        assert!(read("src").is_err());
+        assert!(read("icons/icon.ico").is_err());
+        assert!(read_checkpoint_file(root.to_string_lossy().into_owned(), "relative".into()).is_err());
+    }
+}
+
 /// Reads any file as base64 (used for images attached to the AI chat).
 #[tauri::command]
 pub fn read_file_base64(path: String) -> Result<String, String> {
@@ -82,6 +142,36 @@ pub fn write_file(path: String, content: String) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(&path, content).map_err(|e| e.to_string())
+}
+
+/// Binary copies chosen in the artifact's Save dialog. Never treat them as editor text.
+#[tauri::command]
+pub async fn write_export(path: String, content: String) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let ext = Path::new(&path).extension().and_then(|s| s.to_str()).unwrap_or_default();
+    let signature: &[u8] = match ext.to_ascii_lowercase().as_str() {
+        "pdf" => b"%PDF-",
+        "docx" => b"PK\x03\x04",
+        "png" => b"\x89PNG\r\n\x1a\n",
+        _ => return Err("Choose a PDF, DOCX or PNG file extension.".into()),
+    };
+    if content.len() > 24 * 1024 * 1024 { return Err("Export exceeds 18 MiB.".into()); }
+    let bytes = STANDARD.decode(content).map_err(|e| e.to_string())?;
+    if !bytes.starts_with(signature) { return Err("Export format does not match the filename.".into()); }
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+#[test]
+fn export_preserves_destination_when_format_is_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.pdf");
+    let write = |data: &str| {
+        tauri::async_runtime::block_on(write_export(path.to_string_lossy().into_owned(), data.into()))
+    };
+    write("JVBERi0xLjQK").unwrap();
+    assert!(write("UEsDBA==").is_err());
+    assert!(write("invalid base64").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"%PDF-1.4\n");
 }
 
 /// Copies a file or folder (recursively) to `to`; returns the path actually used (" copy" is added on name clashes).

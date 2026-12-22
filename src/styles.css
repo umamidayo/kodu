@@ -589,8 +589,10 @@ html:not(.maximized) #app { border: 1px solid var(--border); }
 .preview-address { flex: 1; min-width: 0; border: 0; outline: none; background: none; font-size: 12px; }
 .preview-bar .select { max-width: 120px; }
 .preview-viewport { flex: 1; min-height: 0; position: relative; display: flex; justify-content: center; background: #fff; }
-.preview-viewport.device { background: repeating-linear-gradient(45deg, var(--bg-side), var(--bg-side) 8px, var(--bg-editor) 8px, var(--bg-editor) 16px); }
-.preview-frame { border: 0; height: 100%; background: #fff; max-width: 100%; }
+.preview-viewport.device { overflow: auto; justify-content: safe center; background: repeating-linear-gradient(45deg, var(--bg-side), var(--bg-side) 8px, var(--bg-editor) 8px, var(--bg-editor) 16px); }
+.preview-frame { border: 0; height: 100%; background: #fff; flex: none; }
+.preview-viewport:popover-open { position: fixed; inset: 0; width: 100vw; height: 100vh; margin: 0; border: 0; padding: 0; overflow: hidden; justify-content: start; background: white; }
+.preview-viewport:popover-open .preview-frame { transform-origin: top left; }
 .preview-loading { position: absolute; top: 10px; right: 12px; color: #888; }
 .console-btn { position: relative; }
 .console-btn.on { background: var(--bg-active); }

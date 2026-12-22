@@ -2,6 +2,30 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.7.0] - 2026-12-21
+
+### Design and review in AI Chat
+- Try interactive HTML and React mockups in chat. Compare variants and revisions side by side, annotate a detail or choose **Use this design** to prepare an implementation request. Previews start on demand.
+- Preview SVG artwork and save it as SVG or PNG. Save generated reports as Markdown, text, CSV or JSON, with PDF and DOCX export for Markdown and text.
+- Use `/memory` to keep project decisions, open checks and assumptions across chats. Pin up to four workspace files to include fresh excerpts, including unsaved edits, in future requests.
+
+### Models and usage
+- Click **Usage → Check limits** for Claude Code. Supported accounts show remaining usage and reset times in chat. If the CLI doesn't provide a structured report, you can still check in a Claude tab.
+- Claude's automatic model choices show the last reported version when available. Pin that version from the model selector.
+- Attach images to Codex chat. Images from earlier requests stay with their original provider when you switch.
+
+### Check the result
+- Expand **Verification** for commands, exit codes, test counts, diagnostics and saved logs. Background jobs now announce when they finish. Use `/jobs` to inspect or stop them.
+- Check a local web preview at different widths, inspect controls, try interactions and review screenshots before sharing them.
+- Use `/desktop` to select a running Windows build inside your project. Approve individual checks and disconnect at any time. Use `/video` to inspect a local recording, sample playback timing or attach a frame.
+- Use `/dictate` for a spoken draft or `/speak` to read the latest reply aloud with Windows speech support.
+
+### Reliability and performance
+- Review a restore before applying it. Kodu checks for conflicts across turns and keeps checkpoints after a failed write so you can retry. Files already restored stay restored.
+- Agent searches respect file and folder scope before limiting results. Long file reads resume in order and flag edits between pages.
+- Cursor movement avoids repeated index reads and diagnostics scans. With auto-update enabled, local Ollama indexing refreshes when you open a project.
+- Concurrent chats keep separate approvals. Changing workspaces stops active chat runs.
+
 ## [0.6.0] - 2026-12-21
 
 ### Models and usage

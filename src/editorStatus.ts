@@ -2,6 +2,72 @@
 import * as monaco from "monaco-editor";
 import { activeFile, editor, languageName, runEditorAction } from "./editor";
 import { pick } from "./palette";
+import { bus, state } from "./state";
+import { indexProgress, indexStatus } from "./indexer";
+import { icon } from "./ui";
+
+/** Refresh each status item on its own events, independently of the full toolbar. */
+export function initEditorStatus(sbPos: HTMLElement, sbProblems: HTMLElement, sbIndex: HTMLElement) {
+  function renderDiagnostics() {
+    const markers = monaco.editor.getModelMarkers({});
+    let errors = 0, warnings = 0;
+    for (const marker of markers) {
+      if (marker.severity === monaco.MarkerSeverity.Error) errors++;
+      if (marker.severity === monaco.MarkerSeverity.Warning) warnings++;
+    }
+    sbProblems.replaceChildren(icon("error"), ` ${errors} `, icon("warning"), ` ${warnings}`);
+  }
+
+  // A single movement often emits both cursor and selection events.
+  let positionPending = false;
+  function schedulePosition() {
+    if (positionPending) return;
+    positionPending = true;
+    requestAnimationFrame(() => {
+      positionPending = false;
+      const af = activeFile();
+      if (!af) return;
+      const p = editor.getPosition();
+      const sel = af.selection;
+      const selLen = sel && !sel.isEmpty() ? af.model.getValueLengthInRange(sel) : 0;
+      sbPos.textContent = `Ln ${p?.lineNumber ?? 1}, Col ${p?.column ?? 1}${selLen ? ` (${selLen} selected)` : ""}`;
+    });
+  }
+
+  let indexView = 0;
+  function renderIndexStatus() {
+    const view = ++indexView;
+    const prog = indexProgress();
+    sbIndex.classList.toggle("hidden", !state.root);
+    if (!state.root) return;
+    if (prog && !prog.finished) {
+      sbIndex.replaceChildren(icon("database", "codicon-modifier-spin"), ` Indexing ${prog.total ? `${Math.min(prog.done, prog.total)}/${prog.total}` : "…"}`);
+      sbIndex.title = "Building the codebase index (click to cancel)";
+      return;
+    }
+    void indexStatus().then((s) => {
+      if (view !== indexView) return;
+      if (!s) {
+        sbIndex.replaceChildren(icon("database"), " Index off");
+        sbIndex.title = "No codebase index — run \"Index: Build\" to embed the workspace for semantic search";
+        return;
+      }
+      const stale = s.model !== state.settings["ai.indexModel"];
+      sbIndex.replaceChildren(icon("database"), stale ? " Rebuild index" : ` ${s.chunks}`);
+      sbIndex.title = stale ? "Embedding model changed. Rebuild the codebase index." :
+        `Codebase index: ${s.chunks} chunks over ${s.files} files (${s.model})`;
+    });
+  }
+
+  bus.on("cursor", schedulePosition);
+  bus.on("selection", schedulePosition);
+  bus.on("active-editor", schedulePosition);
+  bus.on("index-progress", renderIndexStatus);
+  monaco.editor.onDidChangeMarkers(renderDiagnostics);
+  renderDiagnostics();
+  renderIndexStatus();
+  schedulePosition();
+}
 
 /** Models whose language was picked by hand (the label then shows Monaco's name for it). */
 const overridden = new WeakSet<monaco.editor.ITextModel>();

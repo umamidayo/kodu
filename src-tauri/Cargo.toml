@@ -1,6 +1,6 @@
 [package]
 name = "kodu"
-version = "0.6.0"
+version = "0.7.0"
 description = "Kodu - a fast, AI-native code editor"
 edition = "2021"
 
@@ -12,6 +12,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.7.3", features = [] }
 
 [dependencies]
+base64 = "0.23.1"
+tempfile = "3.27.0"
 tauri = { version = "2.12.4", features = [] }
 tauri-plugin-dialog = "2.8.3"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -32,6 +34,7 @@ tauri-plugin-process = "2.4.0"
 tauri-plugin-opener = "2.7.3"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]

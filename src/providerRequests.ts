@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { state } from "./state";
 import { backend, providers, type Provider } from "./providers";
-import { cliResult, promptFor, parseReply, type FunctionTool, type ProviderResult } from "./providerProtocol";
+import { cliResult, codexInput, promptFor, parseReply, type FunctionTool, type ProviderResult } from "./providerProtocol";
 
 export async function checkLogin(provider: Provider) {
   if (!state.settings["ai.planOnly"]) return;
@@ -10,7 +10,7 @@ export async function checkLogin(provider: Provider) {
   await invoke("provider_login", { provider, custom: state.settings[providers[provider].path] });
 }
 
-async function run(provider: Provider, model: string, prompt: string, signal?: AbortSignal): Promise<ProviderResult> {
+async function run(provider: Provider, model: string, prompt: string, signal?: AbortSignal, images?: string[]): Promise<ProviderResult> {
   await checkLogin(provider);
   if (signal?.aborted) throw new Error("Cancelled");
   const id = crypto.randomUUID();
@@ -54,7 +54,7 @@ async function run(provider: Provider, model: string, prompt: string, signal?: A
         const timer = window.setTimeout(stop, 240_000);
         signal?.addEventListener("abort", stop);
         unlisten.push(() => { clearTimeout(timer); signal?.removeEventListener("abort", stop); });
-        await invoke("provider_run", { id, provider, custom: state.settings[path], model, prompt });
+        await invoke("provider_run", { id, provider, custom: state.settings[path], model, prompt, images });
         if (signal?.aborted) void invoke("claude_cancel", { id }).catch(() => {});
       };
       void start().catch(fail);
@@ -74,6 +74,9 @@ export async function providerRequest(body: Record<string, unknown>, signal?: Ab
     const messages = tools.length ? [{ role: "user", content: promptFor(body.messages, tools, limit) }] : body.messages;
     const res = await invoke<{ model?: string; message: {content: string}; prompt_eval_count: number; eval_count: number }>("ollama_chat", { model, messages, limit });
     result = { text: res.message.content, model: res.model, input: res.prompt_eval_count, output: res.eval_count };
+  } else if (p === "codex") {
+    const { messages, images } = codexInput(body.messages);
+    result = await run(p, model, promptFor(messages, tools, limit), signal, images);
   } else result = await run(p, model, promptFor(body.messages, tools, limit), signal);
   if (signal?.aborted) throw new Error("Cancelled");
   const usage = result.input == null ? undefined : { prompt_tokens: result.input, completion_tokens: result.output ?? 0 };
