@@ -2,6 +2,25 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.8.0] - 2026-12-21
+
+**Before updating from an older version**, let active agents finish and copy any important messages. Kodu imports saved conversations on first launch. It can’t recover messages the previous version never saved.
+
+### Chat history and follow-ups
+- Chats now save individually in your Windows local app data folder. Reopen the same project and select **… → Chat History** to find them. Future updates wait for chat saves before installing.
+- Send a follow-up while the agent works. It appears immediately and guides the next step. Sending new instructions while a command awaits approval skips that command.
+- Press **Tab** to accept a gray suggested follow-up, **Enter** to send it, or **Esc** to dismiss it. Toggle suggestions under **Settings → AI**.
+
+### Progress and notifications
+- See the current action, elapsed time, and how long the provider has been silent. Expand the activity row for commands, task updates and results.
+- Codex and Gemini chat requests now time out after eight minutes without CLI output by default. Adjust the inactivity limit in **Settings → AI**. Shell command timeouts are reported separately.
+- Get Windows notifications and taskbar badges for decisions, finished replies and errors while away from chat. Choose channels and events under **Settings → AI**.
+
+### Subagents and mockups
+- Track each Kodu subagent in the **Subagents** list. Stop one independently or continue it with its saved transcript once the chat is idle.
+- Web searches no longer cover navigation. Use **Back to chat**, **Esc** or the active chat tab to return to the conversation.
+- Open mockup previews beside chat to compare versions, annotate changes and keep the conversation in view.
+
 ## [0.7.0] - 2026-12-21
 
 ### Design and review in AI Chat

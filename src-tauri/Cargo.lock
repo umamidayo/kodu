@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "kodu"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -2239,6 +2239,7 @@ dependencies = [
  "tokio",
  "webview2-com",
  "window-vibrancy",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

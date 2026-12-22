@@ -1,6 +1,6 @@
 [package]
 name = "kodu"
-version = "0.7.0"
+version = "0.8.0"
 description = "Kodu - a fast, AI-native code editor"
 edition = "2021"
 
@@ -34,6 +34,7 @@ tauri-plugin-process = "2.4.0"
 tauri-plugin-opener = "2.7.3"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications"] }
 webview2-com = "0.39.1"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 

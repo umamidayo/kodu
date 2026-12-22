@@ -442,7 +442,7 @@ span.sb-item.sb-on { color: var(--ok); }
 /* Category accents so each card type is identifiable at a glance. */
 .tool-card.edits { border-left-color: var(--ok, #3fb950); }
 .tool-card.command { border-left-color: var(--warn, #d29922); }
-.tool-card.preview { border-left-color: #388bfd; }
+.tool-card.web-tool { border-left-color: #388bfd; }
 .tool-card.subagent-card { border-left-color: #c586c0; flex: none; position: relative; }
 .tool-card.error { border-left-color: var(--error); }
 .tool-card.approval { border-left-color: var(--warn); }
@@ -457,7 +457,6 @@ span.sb-item.sb-on { color: var(--ok); }
 .tool-card .del { color: var(--del); }
 .tool-card.approval { border-color: var(--warn); }
 /* Sub-agent transcript, shown in the chat panel (click the card to view). */
-.sub-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .sub-view-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 12px; flex: none; }
 .sub-view-head > .codicon:first-child { color: #c586c0; }
 .sub-view-title { font-weight: 600; color: var(--fg-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

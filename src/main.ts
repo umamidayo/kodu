@@ -13,7 +13,7 @@ import { initExplorer, setRoot as setExplorerRoot, reveal } from "./explorer";
 import { initSearch, focusSearch } from "./search";
 import { initGit, refreshGit, gitState, commit, sync, checkoutBranch, generateMessage, focusCommitInput } from "./git";
 import { initTerminal, onPanelShown, newTerminal, killAllTerminals, shellProfiles } from "./terminal";
-import { initAgent, focusChat, newChat, onRootChanged, cancelWorkspaceRuns, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI, queueProblemFix } from "./agent";
+import { initAgent, focusChat, newChat, onRootChanged, cancelWorkspaceRuns, flushChatHistory, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI, queueProblemFix } from "./agent";
 import { initPreview, openPreview, reloadPreview, closePreview } from "./preview";
 import { openMarkdownPreview, isMarkdown } from "./mdPreview";
 import { shortName } from "./modelPicker";
@@ -191,6 +191,7 @@ async function openRoot(path: string) {
     return;
   }
   if (ed.hasDirtyFiles() && !(await confirmBox("You have unsaved changes. Switch folders anyway? Unsaved changes will be lost.", "Discard & Switch", true))) return;
+  try { await flushChatHistory(); } catch (err) { return toast(String(err), "error"); }
   ed.persistSession();
   cancelWorkspaceRuns();
   state.root = path;
@@ -201,7 +202,7 @@ async function openRoot(path: string) {
   await ed.resetForNewRoot();
   await setExplorerRoot(path);
   await ed.restoreSession();
-  onRootChanged();
+  await onRootChanged();
   bus.emit("workspace-ready");
   void invoke("watch_root", { root: path }).catch((e) => console.warn("watch failed", e));
   void refreshGit();
@@ -226,6 +227,7 @@ async function openFolderDialog() {
 
 async function closeFolder() {
   if (ed.hasDirtyFiles() && !(await confirmBox("You have unsaved changes. Close the folder anyway?", "Discard & Close", true))) return;
+  try { await flushChatHistory(); } catch (err) { return toast(String(err), "error"); }
   ed.persistSession();
   cancelWorkspaceRuns();
   state.root = null;
@@ -233,7 +235,7 @@ async function closeFolder() {
   store.set("lastRoot", null);
   await ed.resetForNewRoot();
   await setExplorerRoot(null);
-  onRootChanged();
+  await onRootChanged();
   await refreshGit();
   renderGitStatus();
 }
@@ -562,6 +564,7 @@ bus.on("open-root", (p) => void openRoot(p as string));
 bus.on("show-view", (v) => showView(v as View));
 bus.on("toggle-panel", (v) => togglePanel(v as boolean | undefined));
 bus.on("toggle-chat", (v) => toggleChat(v as boolean | undefined));
+bus.on("open-chat-notice", () => toggleChat(true, false));
 bus.on("git-branch", renderGitStatus);
 bus.on("active-editor", renderEditorStatus);
 let appliedEffect = "";
@@ -625,14 +628,20 @@ async function boot() {
   const win = getCurrentWindow();
   await win.onCloseRequested(async (e) => {
     if (ed.hasDirtyFiles() && !(await confirmBox("You have unsaved changes. Quit anyway?", "Quit", true))) e.preventDefault();
-    else ed.persistSession();
+    else {
+      try { await flushChatHistory(); }
+      catch (err) {
+        if (!(await confirmBox(String(err) + " Quit without saving chat history?", "Quit anyway", true))) return e.preventDefault();
+      }
+      ed.persistSession();
+    }
   });
 
   // A plain "New Window" starts empty instead of reopening the last folder.
   const fresh = await invoke<boolean>("is_new_window");
   const last = (await invoke<string | null>("launch_path")) ?? (fresh ? null : store.get<string | null>("lastRoot", null));
   if (last) await openRoot(last);
-  else { await setExplorerRoot(null); onRootChanged(); }
+  else { await setExplorerRoot(null); await onRootChanged(); }
 
   const bootMs = Math.round(performance.now() - t0);
   sbBoot.textContent = `⚡ ${bootMs} ms`;

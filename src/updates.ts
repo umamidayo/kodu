@@ -9,7 +9,7 @@ import { marked } from "marked";
 import { state, store } from "./state";
 import { h, icon, toast, confirmBox } from "./ui";
 import { openCustomTab, hasUnsaved, saveAll } from "./editor";
-import { isRunning } from "./agent";
+import { isRunning, flushChatHistory } from "./agent";
 import changelog from "../CHANGELOG.md?raw";
 
 export const REPO_URL = "https://github.com/umamidayo/kodu";
@@ -81,13 +81,17 @@ async function install(update: Update, installBtn: HTMLButtonElement, skipBtn: H
   const fill = bar.firstElementChild as HTMLElement;
   let total = 0, got = 0;
   try {
-    await update.downloadAndInstall((e) => {
+    await update.download((e) => {
       if (e.event === "Started") { total = e.data.contentLength ?? 0; status.textContent = "Downloading…"; }
       else if (e.event === "Progress") {
         got += e.data.chunkLength;
         if (total) { fill.style.width = `${Math.min(100, (got / total) * 100)}%`; status.textContent = `Downloading… ${Math.round((got / total) * 100)}%`; }
-      } else if (e.event === "Finished") { fill.style.width = "100%"; status.textContent = "Installing…"; }
+      } else if (e.event === "Finished") { fill.style.width = "100%"; }
     });
+    status.textContent = "Saving chat history…";
+    await flushChatHistory();
+    status.textContent = "Installing…";
+    await update.install();
     store.set("update:justUpdatedFrom", update.currentVersion);
     await relaunch();
   } catch (e) {

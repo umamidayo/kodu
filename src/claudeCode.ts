@@ -167,7 +167,7 @@ function mapTool(name: string, i: any, root: string): [string, Record<string, un
     }];
     case "Write": return ["write_file", { path: rel(i.file_path), content: i.content }];
     case "NotebookEdit": return ["edit_file", { path: rel(i.notebook_path), old_string: "", new_string: i.new_source }];
-    case "Bash": case "PowerShell": return ["run_command", { command: i.command }];
+    case "Bash": case "PowerShell": return ["run_command", { command: i.command, purpose: i.description }];
     case "Grep": return ["search_files", { query: i.pattern, path: rel(i.path) }];
     case "Glob": return ["find_files", { pattern: i.pattern }];
     case "LS": return ["list_dir", { path: rel(i.path) }];
@@ -229,6 +229,8 @@ export interface ClaudeTurn {
   history?: string;
   signal: AbortSignal;
   render: () => void;
+  activity?: (stage?: string, tool?: ToolCall) => void;
+  redirected?: () => boolean;
   /** Asks the user to approve a command shown on the card with this call id. */
   approveCommand: (callId: string, command: string) => Promise<boolean>;
   /** Asks the user to approve a non-Kodu MCP tool call. */
@@ -239,6 +241,7 @@ export interface ClaudeTurn {
 }
 
 const APPEND_PROMPT = [
+  "Before using tools, briefly tell the user what you plan to do. Give short, concrete progress updates at milestones and before long commands. Skip repetitive narration and private reasoning.",
   "You are running inside the Kodu IDE on Windows. The user reviews every file edit you make in Kodu's review bar and approves shell commands there.",
   "Be economical with context: read only the parts of files you need, prefer targeted searches, and avoid re-reading files you already have.",
 ].join(" ");
@@ -306,6 +309,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
       calls.set(toolId, entry);
     }
     if (input && Object.keys(input).length) entry.call.function.arguments = JSON.stringify(mapTool(name, input, t.root)[1]);
+    t.activity?.(undefined, entry.call);
     return entry.call;
   };
 
@@ -314,6 +318,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
     const input = p.tool_input ?? {};
     const callId: string = p.tool_use_id ?? "";
     if (callId && !calls.has(callId)) addCall(assistant ?? newAssistant(), callId, name, input);
+    if (t.redirected?.()) return { decision: "deny", reason: "The user sent new instructions. Stop before taking another action." };
     if (EDIT_TOOLS.has(name)) {
       if (t.mode !== "agent") return { decision: "deny", reason: `${t.mode === "ask" ? "Ask" : "Plan"} mode is read-only in Kodu.` };
       const path = String(input.file_path ?? input.notebook_path ?? "");
@@ -344,10 +349,12 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
     if (e.parent_tool_use_id) return; // sub-agent (Task) internals: its result card covers it
     if ((e.type === "rate_limit_event" || (e.type === "assistant" || e.type === "result") && (e.usage_report || e.rate_limits))
       && custom === (state.settings["claudeCode.path"] ?? "")) recordClaudeLimits(custom, e);
+    t.activity?.();
     switch (e.type) {
       case "rate_limit_event": return;
       case "system":
         if (e.subtype === "init" && e.session_id) {
+          t.activity?.("Session started");
           sessionModel = reportedId(e.model);
           session = e.session_id;
           hookHandlers.set(session, hook);
@@ -357,6 +364,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
       case "stream_event": {
         const ev = e.event ?? {};
         if (ev.type === "message_start") {
+          t.activity?.("Preparing a response");
           const a = newAssistant();
           a.reportedModel = reportedId(ev.message?.model) ?? a.reportedModel;
           curMsgId = ev.message?.id ?? "";
@@ -365,7 +373,10 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
           blockCall.set(ev.index, addCall(assistant, ev.content_block.id, ev.content_block.name, null));
         } else if (ev.type === "content_block_delta" && assistant) {
           const d = ev.delta ?? {};
-          if (d.type === "text_delta") assistant.content = (assistant.content ?? "") + d.text;
+          if (d.type === "text_delta") {
+            if (!assistant.content) t.activity?.("Writing reply");
+            assistant.content = (assistant.content ?? "") + d.text;
+          }
           else if (d.type === "thinking_delta") assistant.reasoning = (assistant.reasoning ?? "") + d.thinking;
         }
         break;
@@ -385,6 +396,7 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
         break;
       }
       case "user": {
+        t.activity?.("Reviewing tool results");
         for (const b of Array.isArray(e.message?.content) ? e.message.content : []) {
           if (b?.type !== "tool_result") continue;
           let out = resultText(b.content);
@@ -399,6 +411,10 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
           }
         }
         assistant = null;
+        if (!stopped && t.redirected?.()) {
+          stopped = true;
+          void invoke("claude_cancel", { id });
+        }
         break;
       }
       case "result": {

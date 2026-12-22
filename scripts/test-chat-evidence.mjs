@@ -81,7 +81,8 @@ test("model compaction and history reload retain a bounded log link and counts w
   const deps = {
     state: { root: "project", settings: {} }, summarizedView: view => ({ view, covers: 0 }),
     chat: { id: "test" }, chats: [], emptyTabs: new Set(), store: { set: (key, value) => saved.set(key, JSON.stringify(value)) },
-    chatsKey: () => "chats", lastChatKey: () => "last"
+    chatsKey: () => "chats", lastChatKey: () => "last", historyWorkspace: "chats",
+    historyFiles: { save: (key, value) => saved.set(key, JSON.stringify(value)) }
   };
   const saved = new Map();
   const fn = new Function(...Object.keys(deps), compile(
@@ -95,8 +96,10 @@ test("model compaction and history reload retain a bounded log link and counts w
   const msgs = [assistant(t), result, assistant(), assistant(), { ...assistant(), manualCheck: "confirmed" }];
   const view = await fn.compactMessages(msgs, "", "", {});
   assert.doesNotMatch(JSON.stringify(fn.apiMessages(view, "", false)), /logRef|logStats|manualCheck|uuid|# pass 14/);
-  fn.saveChats({ id: "test", messages: msgs });
-  const [chat] = JSON.parse(saved.get("chats"));
+  deps.chat.messages = msgs;
+  deps.chats.push(deps.chat);
+  fn.saveChats(deps.chat);
+  const chat = JSON.parse(saved.get("chats"));
   assert.deepEqual(chat.messages[1].logRef, [123, "uuid"]);
   assert.equal(evidence.evidenceFor(t, chat.messages[1]).counts.passed, 14);
   assert.equal(chat.messages.at(-1).manualCheck, "confirmed");

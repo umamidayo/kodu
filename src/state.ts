@@ -44,6 +44,12 @@ export interface Settings {
   "ai.editModel": string;
   /** Let the agent run terminal commands without asking. */
   "ai.autoApproveCommands": boolean;
+  "ai.windowsNotifications": boolean;
+  "ai.chatSuggestions": boolean;
+  "ai.taskbarBadge": boolean;
+  "ai.notifyOnDecision": boolean;
+  "ai.notifyOnFinish": boolean;
+  "ai.cliIdleMinutes": number;
   "ai.maxSteps": number;
   /** Hard ceiling the step budget may auto-extend to while the agent is productive. */
   "ai.maxStepsCeiling": number;
@@ -127,6 +133,12 @@ export const defaultSettings: Settings = {
   "ai.autocompleteModel": "ollama/qwen2.5-coder:1.5b",
   "ai.editModel": "codex-cli/default",
   "ai.autoApproveCommands": false,
+  "ai.windowsNotifications": true,
+  "ai.chatSuggestions": true,
+  "ai.taskbarBadge": true,
+  "ai.notifyOnDecision": true,
+  "ai.notifyOnFinish": true,
+  "ai.cliIdleMinutes": 8,
   "ai.maxSteps": 40,
   "ai.maxStepsCeiling": 200,
   "ai.autoSummarize": true,
@@ -215,7 +227,7 @@ export async function updateSettings(patch: Partial<Settings>) {
   bus.emit("settings");
 }
 
-// Small per-user persistence (recent folders, layout, chat history).
+// Small per-user preferences. Transcripts are stored separately by chatHistory.
 export const store = {
   get<T>(key: string, fallback: T): T {
     try {

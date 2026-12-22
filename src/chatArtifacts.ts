@@ -102,6 +102,8 @@ function designCard(variants: Design[], versions: Versions, chat: DesignChat, pi
   let view: "idle" | "code" | "run" = "idle";
   let compare: Design | undefined;
   let expanded = false;
+  const side = h("aside", { class: "design-side", "aria-label": "Mockup preview" });
+  let chatHost: HTMLElement | null = null;
   const modal = h("dialog", { class: "design-modal", "aria-label": "Compare designs", oncancel: () => stop() });
   const slot = h("div", null, card);
   let generation = 0;
@@ -109,24 +111,35 @@ function designCard(variants: Design[], versions: Versions, chat: DesignChat, pi
     h("button", { class: "btn small" + (accent ? " primary" : ""), onclick: fn }, text);
   const stop = () => {
     observer.disconnect();
+    hostObserver.disconnect();
+    chatHost?.classList.remove("with-design");
+    chatHost = null;
     document.removeEventListener("visibilitychange", hidden);
     document.removeEventListener("keydown", escape);
     if (suspend === stop) suspend = undefined;
     view = "idle"; expanded = false; compare = undefined; draw();
   };
   const hidden = () => { if (document.hidden) stop(); };
-  const escape = (e: KeyboardEvent) => { if (e.key === "Escape" && expanded) { e.stopPropagation(); stop(); } };
+  const escape = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented) { e.stopPropagation(); stop(); } };
+  const hostObserver = new MutationObserver(() => {
+    if (chatHost?.matches(".collapsed,.chat-minimized,.history-open")) stop();
+  });
   const observer = new IntersectionObserver(entries => {
     if (!card.isConnected || entries.at(-1)?.isIntersecting === false) stop();
   });
   function open(next: typeof view) {
     if (suspend !== stop) suspendDesigns();
     suspend = stop;
+    chatHost ??= slot.closest<HTMLElement>(".chat");
+    if (chatHost) {
+      chatHost.classList.add("with-design");
+      hostObserver.observe(chatHost, { attributes: true, attributeFilter: ["class"] });
+    }
     view = next;
-    observer.observe(card);
     document.addEventListener("visibilitychange", hidden);
     document.addEventListener("keydown", escape);
     draw();
+    observer.observe(card);
   }
   async function mount(d: Design, host: HTMLElement, gen: number) {
     try {
@@ -151,14 +164,21 @@ function designCard(variants: Design[], versions: Versions, chat: DesignChat, pi
   }
   function draw() {
     const gen = ++generation;
-    if (expanded && !modal.open) {
-      document.body.append(modal);
-      modal.append(card);
-      modal.showModal();
-    } else if (!expanded && modal.open) {
-      modal.close();
+    if (!expanded && modal.open) { modal.close(); modal.remove(); }
+    if (view === "idle") {
+      side.remove();
       slot.append(card);
-      modal.remove();
+    } else {
+      if (slot.contains(card)) slot.replaceChildren(button("Close mockup preview", stop));
+      if (expanded && !modal.open) {
+        side.remove();
+        document.body.append(modal);
+        modal.append(card);
+        modal.showModal();
+      } else if (!expanded && !side.isConnected) {
+        side.append(card);
+        document.body.append(side);
+      }
     }
     card.classList.toggle("is-expanded", expanded);
     const list = versions.get(active.id)!;
@@ -177,7 +197,7 @@ function designCard(variants: Design[], versions: Versions, chat: DesignChat, pi
       iconButton(expanded ? "screen-normal" : "screen-full", expanded ? "Collapse" : "Expand", () => {
         expanded = !expanded; compare = undefined; open(view === "idle" ? "run" : view);
       }), view !== "idle" && iconButton("close", "Stop preview", stop));
-    if (expanded) {
+    if (view !== "idle") {
       const alternatives = [...variants.filter(d => d.id !== active.id), ...list.filter(d => d !== active)];
       if (alternatives.length) {
         const split = h("select", { "aria-label": "Compare with", onchange: () => {
@@ -188,7 +208,7 @@ function designCard(variants: Design[], versions: Versions, chat: DesignChat, pi
       }
     }
     const stage = h("div", { class: "design-stage" });
-    if (view === "idle") stage.append(h("span", null, icon("browser"), " Open a preview to try this design"));
+    if (view === "idle") stage.append(h("span", null, icon("browser"), " Preview opens beside chat"));
     else for (const d of compare ? [active, compare] : [active]) {
       const pane = h("div", { class: "design-pane" });
       stage.append(pane);

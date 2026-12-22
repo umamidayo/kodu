@@ -57,10 +57,10 @@ function ensureListener() {
 }
 
 /** Streams a chat completion; `onData` receives each parsed SSE chunk. */
-export async function streamChat(body: Record<string, unknown>, onData: (chunk: any) => void, signal?: AbortSignal): Promise<void> {
+export async function streamChat(body: Record<string, unknown>, onData: (chunk: any) => void, signal?: AbortSignal, activity?: (stage?: string) => void): Promise<void> {
   if (signal?.aborted) return;
   if (backend(String(body.model)) !== "gateway") {
-    const { delta, usage, model } = await providerRequest(body, signal);
+    const { delta, usage, model } = await providerRequest(body, signal, activity);
     if (!signal?.aborted) onData({ choices: [{ delta }], usage, model });
     return;
   }

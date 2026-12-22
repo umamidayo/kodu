@@ -82,9 +82,10 @@ function row(label: string, control: HTMLElement, hint?: string) {
 }
 
 function toggle(key: keyof Settings, label: string, hint?: string) {
-  const btn = h("button", { class: `switch ${state.settings[key] ? "on" : ""}`, role: "switch", onclick: async () => {
+  const btn = h("button", { class: `switch ${state.settings[key] ? "on" : ""}`, role: "switch", "aria-label": label, "aria-checked": String(!!state.settings[key]), onclick: async () => {
     await updateSetting(key, !state.settings[key] as never);
     btn.classList.toggle("on", !!state.settings[key]);
+    btn.setAttribute("aria-checked", String(!!state.settings[key]));
   } }, h("span", { class: "knob" }));
   return row(label, btn, hint);
 }
@@ -99,7 +100,11 @@ function textInput(key: keyof Settings, label: string, hint?: string, placeholde
 
 function numInput(key: keyof Settings, label: string, hint?: string, min = 1, max = 10_000) {
   const input = h("input", { class: "field", type: "number", value: String(state.settings[key] ?? 0), min, max });
-  const save = () => { const v = Number(input.value); if (!Number.isNaN(v)) void updateSetting(key, v as never); };
+  const save = () => {
+    if (key === "ai.cliIdleMinutes") input.value = String(Math.max(min, Math.min(max, Math.round(Number(input.value) || 8))));
+    const v = Number(input.value);
+    if (!Number.isNaN(v)) void updateSetting(key, v as never);
+  };
   input.addEventListener("change", save);
   return row(label, input, hint);
 }
@@ -330,9 +335,16 @@ function renderAI() {
   }
   bodyEl!.append(
     h("div", { class: "settings-section-title" }, "Agent behavior"),
+    toggle("ai.chatSuggestions", "Chat follow-up suggestions", "Show a suggested next message after replies. Tab fills the draft, Enter sends it and Esc dismisses it."),
     numInput("ai.maxSteps", "Step budget", "tool-call cycles before the budget auto-extends", 5, 200),
     numInput("ai.maxStepsCeiling", "Step ceiling", "hard cap the budget may extend to", 10, 1000),
     toggle("ai.autoApproveCommands", "Auto-approve commands", "or allowlist per repo from the approval dialog"),
+    numInput("ai.cliIdleMinutes", "CLI inactivity timeout", "Minutes without any response during a Codex or Gemini chat request (1–30). Shell commands have separate limits.", 1, 30),
+    h("div", { class: "settings-section-title" }, "Chat notifications"),
+    toggle("ai.windowsNotifications", "Windows notifications", "Show a private alert when you’re away from the chat. Click to return to the conversation."),
+    toggle("ai.taskbarBadge", "Taskbar icon badge", "Show ! for decisions or a count of chats with unread replies."),
+    toggle("ai.notifyOnDecision", "When AI needs a decision", "Includes approvals, proposed plans and interactive choices."),
+    toggle("ai.notifyOnFinish", "When AI finishes", "Includes errors. Stopping a run yourself stays quiet."),
     h("div", { class: "settings-section-title" }, "Context & compaction"),
     toggle("ai.autoSummarize", "Auto-summarize old turns"),
     toggle("ai.promptCaching", "Prompt caching", "reuses the unchanged prompt prefix between agent steps (much cheaper input on Claude)"),

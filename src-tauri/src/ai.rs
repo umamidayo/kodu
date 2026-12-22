@@ -1,7 +1,7 @@
 //! Proxy to the Vercel AI Gateway (OpenAI-compatible API). The API key never reaches the webview.
-use futures_util::StreamExt;
+use futures_util::{future::{AbortHandle, Abortable}, StreamExt};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, State};
 
@@ -9,7 +9,7 @@ const GATEWAY: &str = "https://ai-gateway.vercel.sh/v1";
 
 #[derive(Default)]
 pub struct AiState {
-    cancelled: Mutex<HashSet<String>>,
+    active: Mutex<HashMap<String, AbortHandle>>,
     client: reqwest::Client,
 }
 
@@ -133,6 +133,15 @@ pub async fn ai_complete(state: State<'_, AiState>, body: Value) -> Result<Value
 /// Streaming chat completion. Emits `ai-event` with each SSE `data:` payload, then `done`.
 #[tauri::command]
 pub async fn ai_stream(app: AppHandle, state: State<'_, AiState>, id: String, body: Value) -> Result<(), String> {
+    let (handle, registration) = AbortHandle::new_pair();
+    state.active.lock().unwrap().insert(id.clone(), handle);
+    let stream = stream_gateway(app, &state, id.clone(), body);
+    let result = Abortable::new(stream, registration).await;
+    state.active.lock().unwrap().remove(&id);
+    result.unwrap_or(Ok(()))
+}
+
+async fn stream_gateway(app: AppHandle, state: &AiState, id: String, body: Value) -> Result<(), String> {
     let emit = |data: Option<String>, error: Option<String>, done: bool| {
         let _ = app.emit("ai-event", AiEvent { id: id.clone(), data, error, done });
     };
@@ -165,10 +174,6 @@ pub async fn ai_stream(app: AppHandle, state: State<'_, AiState>, id: String, bo
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        if state.cancelled.lock().unwrap().remove(&id) {
-            emit(None, None, true);
-            return Ok(());
-        }
         match chunk {
             Ok(bytes) => buf.extend_from_slice(&bytes),
             Err(e) => {
@@ -187,14 +192,15 @@ pub async fn ai_stream(app: AppHandle, state: State<'_, AiState>, id: String, bo
             }
         }
     }
-    state.cancelled.lock().unwrap().remove(&id);
     emit(None, None, true);
     Ok(())
 }
 
 #[tauri::command]
 pub fn ai_cancel(state: State<AiState>, id: String) {
-    state.cancelled.lock().unwrap().insert(id);
+    if let Some(handle) = state.active.lock().unwrap().remove(&id) {
+        handle.abort();
+    }
 }
 
 /// Embeddings endpoint (used by the codebase index).
@@ -242,12 +248,17 @@ async fn ollama(endpoint: &str, body: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn ollama_chat(model: String, messages: Value, limit: Option<u32>) -> Result<Value, String> {
+pub async fn ollama_chat(state: State<'_, AiState>, id: Option<String>, model: String, messages: Value, limit: Option<u32>) -> Result<Value, String> {
     let mut body = serde_json::json!({"model":model,"messages":messages,"stream":false});
     if let Some(n) = limit {
         body["options"] = serde_json::json!({"num_predict":n});
     }
-    ollama("chat", body).await
+    let Some(id) = id else { return ollama("chat", body).await };
+    let (handle, registration) = AbortHandle::new_pair();
+    state.active.lock().unwrap().insert(id.clone(), handle);
+    let result = Abortable::new(ollama("chat", body), registration).await;
+    state.active.lock().unwrap().remove(&id);
+    result.map_err(|_| "Cancelled".to_string())?
 }
 
 /// Internal helper for the codebase index (also called by Claude's MCP bridge).

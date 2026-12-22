@@ -1,7 +1,13 @@
 // AI chat + agent: streaming chat, workspace tools, command approval, reviewable edits, chat history.
 import { Marked } from "marked";
+import { chatNotices } from "./chatNotices";
+import { actionLabel, advance, commandTimeout, describeProgress, shellSeconds, startProgress, type Progress } from "./turnProgress";
+import { cliIdleMs } from "./providerProtocol";
 import { appCheck, chooseDevelopmentWindow, dictate, disconnectWindow } from "./development";
 import { designBlocks, renderArtifacts, specialBlock, suspendDesigns, type DesignChat } from "./chatArtifacts";
+import { SubagentRuns } from "./subagentRuns";
+import { nextSuggestion, suggestionSuffix, suggestionText } from "./chatSuggestion";
+import { chatHistory } from "./chatHistory";
 import { DESIGN_HINT } from "./chatDesign";
 import { editNotes, projectContext } from "./projectNotes";
 import { readFilePage, TOOL_RESULT_LIMIT } from "./fileRead";
@@ -88,9 +94,12 @@ type UIMsg = ChatMessage & EvidenceFields & {
   error?: string;
   /** Sub-agent transcripts keyed by spawn_agent call id (never sent to the API). */
   subs?: Record<string, UIMsg[]>;
+  subStatus?: "stopped" | "failed" | "done" | "limit";
+  suggestion?: string;
 };
 
 interface Chat extends Pick<DesignChat, "design"> {
+  updated?: number;
   elapsed?: number;
   id: string;
   title: string;
@@ -103,6 +112,8 @@ interface Chat extends Pick<DesignChat, "design"> {
   summaryCovers?: number;
   /** Messages waiting to run after the current turn (Cursor-style queue). */
   queue?: Queued[];
+  /** Visible immediately, inserted into provider history after any open tool batch. */
+  followUps?: UIMsg[];
   /** Claude Code session backing this chat, and the message count it was in sync at. */
   claudeSession?: string;
   claudeAt?: number;
@@ -143,12 +154,55 @@ function pendingApproval(): { id: string; resolve: (ok: boolean | { ok: boolean;
 }
 /** Per-run context (checkpoints + approval slot of the chat being run). */
 interface RunCtx {
+  childSignal?: AbortSignal;
+  model: string;
+  progress: Progress;
   root: string;
   c: Chat;
   cps: ChatCheckpoints;
   approval: { id: string; resolve: (ok: boolean | { ok: boolean; always?: boolean }) => void } | null;
 }
 const contexts = new Map<Chat, RunCtx>();
+let notices: ReturnType<typeof chatNotices>;
+
+function phase(ctx: RunCtx, kind: Progress["phase"], label: string, limit?: number) {
+  advance(ctx.progress, kind, label, limit);
+  if (ctx.c === chat) renderRunStatus();
+}
+
+function renderRunStatus() {
+  const ctx = contexts.get(chat);
+  thinkingEl.classList.toggle("hidden", !ctx);
+  if (!ctx) return;
+  const p = ctx.progress;
+  const waiting = !!ctx.approval || p.phase === "approval";
+  const { label, detail, elapsed } = describeProgress(p, queueItems().length);
+  const text = waiting ? "Waiting for your decision" : label + (chat.followUps?.length ? " · Follow-up sent for next step" : "");
+  if (thinkingEl.dataset.label !== text) {
+    thinkingEl.dataset.label = text;
+    thinkingEl.replaceChildren(waiting ? icon("bell") : workWave(),
+      h("div", { class: "turn-stage" }, h("span", { role: "status", title: text }, text), h("small")),
+      h("span", { class: "turn-elapsed", title: "Elapsed time for this turn" }));
+  }
+  const hint = thinkingEl.querySelector("small")!;
+  if (hint.textContent !== (waiting ? "" : detail)) hint.textContent = waiting ? "" : detail;
+  const clock = thinkingEl.lastElementChild!;
+  if (clock.textContent !== elapsed) clock.textContent = elapsed;
+}
+
+async function decision<T>(ctx: RunCtx, response: Promise<T>) {
+  notices.report(ctx.c.id, "decision");
+  const previous = ctx.progress;
+  ctx.progress = startProgress();
+  ctx.progress.started = previous.started;
+  phase(ctx, "approval", "Waiting for your decision");
+  try { return await response; }
+  finally {
+    notices.clear(ctx.c.id);
+    ctx.progress = previous;
+    ctx.progress.lastEvent = Date.now();
+  }
+}
 const changes = new Map<string, Change>();
 const expanded = new Set<string>();
 
@@ -217,7 +271,7 @@ const TOOLS = [
   tool("web_search", "Search the web (DuckDuckGo). Returns titles, URLs and snippets. Use for current documentation, library versions, error messages, API changes — anything outside the workspace. Read a promising result with web_fetch before citing it.",
     { query: str("Search query"), max_results: { type: "integer", description: "Default 8, max 15" } }, ["query"]),
   tool("shell_exec", "Run a PowerShell command in a persistent session: working directory, variables and environment carry over between calls. Prefer this over run_command. Output is captured. If it times out, the session is restarted.",
-    { command: str("PowerShell command or script"), timeout_seconds: { type: "integer", description: "Default 120, max 900" } }, ["command"]),
+    { command: str("PowerShell command or script"), purpose: str("Short user-facing description of what you are doing, e.g. Running the release tests"), timeout_seconds: { type: "integer", description: "Default 120, max 900" } }, ["command"]),
   tool("shell_reset", "Restart the persistent shell session, discarding its working directory and variables.", {}, []),
   tool("job_start", "Start a long-running command in the background (dev server, watcher, build) and return its job id. Use job_read to check its output later, and job_stop to stop it.",
     { command: str("PowerShell command to run") }, ["command"]),
@@ -237,7 +291,7 @@ const TOOLS = [
     { path: str("File path relative to the workspace root"), content: str("The full file content") }, ["path", "content"]),
   tool("delete_file", "Delete a file.", { path: str("File path relative to the workspace root") }, ["path"]),
   tool("run_command", "Run a PowerShell command in the workspace root and return its exit code and output. Use it for builds, tests, linters, git and package managers. Do not start long-running servers, watchers or interactive programs.",
-    { command: str("The PowerShell command line"), timeout_seconds: { type: "integer", description: "Default 120" } }, ["command"]),
+    { command: str("The PowerShell command line"), purpose: str("Short user-facing description of what you are doing"), timeout_seconds: { type: "integer", description: "Default 120, max 900" } }, ["command"]),
   tool("open_preview", "Open a web page in Kodu's preview pane and return its console output. Use for HTML files in the workspace or local dev server URLs (e.g. http://localhost:5173).",
     { target: str("Workspace-relative path to an .html file or folder, or an http:// URL") }, ["target"]),
   tool("preview_console", "Read the preview pane's browser console (logs, warnings, errors, failed loads) and current URL. Set reload to true to reload the page first, e.g. to verify a fix.",
@@ -289,13 +343,14 @@ async function readablePath(ctx: RunCtx, callId: string, rel: string, interactiv
   // Sub-agents can't prompt: their cards show no approval buttons, and parallel
   // explores would overwrite each other in the run's single approval slot.
   if (!interactive) throw new Error(`Path "${rel}" is outside the workspace. Sub-agents can only read workspace files; report back and let the main agent read it.`);
-  const ok = await new Promise<{ ok: boolean }>((resolve) => { ctx.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+  const ok = await requestApproval(ctx, callId);
   ctx.approval = null;
   if (!ok.ok) throw new Error(`The user declined to read ${rel}.`);
   return abs;
 }
 
 async function track(ctx: RunCtx, path: string, original: string | null, written?: string | null) {
+  ctx.childSignal?.throwIfAborted();
   if (ctx.root !== state.root || runs.get(ctx.c.id)?.signal.aborted) throw new Error("Chat stopped or workspace changed before the edit");
   const turn = ctx.c.messages.findLast(m => m.role === "user" && !m.nudge);
   if (!turn) throw new Error("Missing checkpoint turn");
@@ -303,6 +358,7 @@ async function track(ctx: RunCtx, path: string, original: string | null, written
   recordTouch(ctx.cps, turn.id, path, original, written);
   // Make the original durable before touching a workspace file.
   await saveCheckpoints(ctx.c.id, ctx.cps, ctx.root);
+  ctx.childSignal?.throwIfAborted();
   if (ctx.root !== state.root || runs.get(ctx.c.id)?.signal.aborted) throw new Error("Chat stopped or workspace changed before the edit");
   if (isDirty(path) && (written === undefined || await getFileContent(path) !== original))
     throw new Error("Unsaved edits changed the file. Save the file and retry.");
@@ -375,7 +431,7 @@ async function callMcpTool(ctx: RunCtx, callId: string, name: string, args: unkn
   const entry = mcpTools.get(name);
   if (!entry) return `Error: unknown tool ${name}`;
   if (!state.settings["ai.autoApproveCommands"] && !sessionAllowAll) {
-    const ok = await new Promise<{ ok: boolean }>((resolve) => { ctx.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+    const ok = await requestApproval(ctx, callId);
     ctx.approval = null;
     if (!ok.ok) return "The user declined to run this tool.";
   }
@@ -431,7 +487,7 @@ async function execTool(call: ToolCall, interactive: boolean, ctx: RunCtx): Prom
     case "preview_check": {
       if (!interactive || ctx.c !== chat)
         return "Error: Select the active conversation before checking a preview or window.";
-      return name === "app_check" ? appCheck(a, runs.get(ctx.c.id)!.signal) : previewCheck(a);
+      return decision(ctx, name === "app_check" ? appCheck(a, runs.get(ctx.c.id)!.signal) : previewCheck(a));
     }
     case "open_preview": {
       const target = String(a.target ?? "");
@@ -537,12 +593,12 @@ async function execTool(call: ToolCall, interactive: boolean, ctx: RunCtx): Prom
         return `Started background job ${id}. Use job_read ${id} to check its output, or job_stop ${id} to stop it.`;
       }
       render();
-      const timeout = Math.min(Number(a.timeout_seconds) || 120, 900);
+      const timeout = shellSeconds(a.timeout_seconds);
+      phase(ctx, "tool", actionLabel(call), timeout * 1000);
       const res = name === "shell_exec" ? await shellExec(root, command, timeout) : await runShell(root, command, timeout);
       if (res.timed_out) {
-        // Dev servers etc. keep running in the background; whatever was printed is still useful.
         const out = [res.stdout.trimEnd(), res.stderr.trimEnd() ? `[stderr]\n${res.stderr.trimEnd()}` : ""].filter(Boolean).join("\n");
-        return boundedLog(`The command hit the ${a.timeout_seconds || 120}s timeout and is still running in the background (likely a dev server — use open_preview to view it, or preview_console to read its logs).\n${out || "(no output yet — a server usually prints its URL after a few seconds; run_command with a longer timeout_seconds to capture it)"}`);
+        return boundedLog(commandTimeout(name, timeout, out));
       }
       const out = [res.stdout.trimEnd(), res.stderr.trimEnd() ? `[stderr]\n${res.stderr.trimEnd()}` : ""].filter(Boolean).join("\n");
       return boundedLog(`Exit code: ${res.code ?? "?"}\n${out || "(no output)"}`);
@@ -607,6 +663,7 @@ async function systemPrompt(forMode: Mode, root: string, context: string): Promi
   return `You are Kodu Agent, an expert software engineer pair-programming with the user inside the Kodu code editor on their computer.
 
 Environment: Windows, PowerShell. Workspace root: ${root}. Today is ${new Date().toDateString()}.
+Before the first tool batch, briefly tell the user what you plan to do. Include a short progress update with tool calls at meaningful milestones, especially before a long command. Explain what changed or what you found and what comes next. Avoid repetitive narration and private reasoning. No preamble for simple direct answers.
 Top-level entries: ${top.slice(0, 80).map((e) => (e.is_dir ? e.name + "/" : e.name)).join(", ")}
 ${DESIGN_HINT}${context}
 ${rules}${skillsCache.length ? `\n<skills>\nThese skills have detailed instructions. Call load_skill with the name when a task matches one.\n${skillsCache.map((s) => `- ${s.name}: ${s.description}`).join("\n")}\n</skills>\n` : ""}
@@ -783,27 +840,40 @@ const modeSwitchDeadline = new Map<string, number>();
 
 /** Shows the switch-to-agent prompt. Resolves true when the user accepts or the countdown ends. */
 async function askModeSwitch(ctx: RunCtx, callId: string): Promise<boolean> {
-  modeSwitchDeadline.set(callId, Date.now() + MODE_SWITCH_SECONDS * 1000);
-  const ok = await new Promise<{ ok: boolean }>((resolve) => {
+  const visible = () => ctx.c === chat && !subView && !document.hidden && document.hasFocus()
+    && !rootEl.matches(".collapsed,.chat-minimized,.history-open");
+  if (visible()) modeSwitchDeadline.set(callId, Date.now() + MODE_SWITCH_SECONDS * 1000);
+  const ok = await decision(ctx, new Promise<{ ok: boolean }>((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (v: boolean | { ok: boolean }) => {
       if (timer) clearTimeout(timer);
       resolve(typeof v === "object" ? v : { ok: v });
     };
-    timer = setTimeout(() => finish(true), MODE_SWITCH_SECONDS * 1000);
+    // Never grant editing access while the user is away from this conversation.
+    if (modeSwitchDeadline.has(callId)) timer = setTimeout(() => {
+      if (visible() && modeSwitchDeadline.has(callId)) finish(true);
+      else { modeSwitchDeadline.delete(callId); render(); }
+    }, MODE_SWITCH_SECONDS * 1000);
     ctx.approval = { id: callId, resolve: finish };
     render();
-  });
+  }));
   ctx.approval = null;
   modeSwitchDeadline.delete(callId);
   return ok.ok;
+}
+
+function requestApproval(ctx: RunCtx, callId: string) {
+  return decision(ctx, new Promise<{ ok: boolean; always?: boolean }>(resolve => {
+    ctx.approval = { id: callId, resolve: v => resolve(typeof v === "object" ? v : { ok: v }) };
+    render();
+  }));
 }
 
 /** Asks the user to approve a command unless it is auto-approved or allowlisted. */
 async function approveCommand(ctx: RunCtx, callId: string, command: string): Promise<boolean> {
   if (ctx.approval || ctx.root !== state.root || runs.get(ctx.c.id)?.signal.aborted !== false) return false;
   if (state.settings["ai.autoApproveCommands"] || sessionAllowAll || commandAllowed(command)) return true;
-  const ok = await new Promise<{ ok: boolean; always?: boolean }>((resolve) => { ctx.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+  const ok = await requestApproval(ctx, callId);
   ctx.approval = null;
   if (ok.always) allowCommand(command);
   return ok.ok;
@@ -869,6 +939,7 @@ async function slashItems(): Promise<SlashItem[]> {
 }
 
 async function send() {
+  if (historyWorkspace !== chatsKey()) return toast("Please wait for this project's chats to load.");
   if (restoring) return toast("Wait for the restore to finish before sending.");
   const owner = chat;
   const destination = modelFor(mode);
@@ -889,7 +960,8 @@ async function send() {
   const cmd = slash && slashCache.find((c) => c.name === slash[1]);
   const text = cmd ? expandCommand(cmd.template, slash[2].trim()) : typed;
   if (destination !== modelFor(mode)) return toast("The selected model changed. Review your draft before sending.");
-  if (running() || editingQueued >= 0) return enqueue(text);
+  if (running() && contexts.get(owner)?.model !== destination)
+    return toast("Switch back to the active model to send a follow-up, or stop this run first.");
 
   const ctx: Ctx[] = [];
   const af = activeFile();
@@ -916,7 +988,11 @@ async function send() {
 
   if (owner !== chat) return;
   if (destination !== modelFor(mode)) return toast("The selected model changed. Review your draft before sending.");
-  chat.messages.push({ id: crypto.randomUUID(), role: "user", content, display: text, ctx, images: images.length ? images : undefined,
+  const busy = running();
+  if (busy?.signal.aborted || busy && contexts.get(owner)?.model !== destination)
+    return toast("The run is changing. Your draft is still here.");
+  const target = busy ? (chat.followUps ??= []) : chat.messages;
+  target.push({ id: crypto.randomUUID(), role: "user", content, display: text, ctx, images: images.length ? images : undefined,
     imageProvider: images.length && canSeeImages(destination) ? backend(destination) : undefined });
   if (!chat.title) {
     // Placeholder until the first run finishes; then a proper title is generated (see maybeGenerateTitle).
@@ -927,7 +1003,20 @@ async function send() {
   autosize();
   chips = [];
   includeCurrent = true;
-  if (chat === owner) await runAgent();
+  subView = null;
+  if (busy) {
+    contexts.get(owner)?.approval?.resolve(false);
+    saveChats(owner);
+    render();
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  } else if (chat === owner) await runAgent();
+}
+
+function takeFollowUps(c: Chat) {
+  if (!c.followUps?.length) return false;
+  c.messages.push(...c.followUps);
+  delete c.followUps;
+  return true;
 }
 
 // ---------------- Message queue ----------------
@@ -944,27 +1033,7 @@ export function queueProblemFix(text: string, ctx: Ctx[]) {
   } else void runQueued(chat);
 }
 
-/** Sends immediately even while the agent is running: appends to the queue (Cursor-style). */
-function enqueue(text: string) {
-  // Defense in depth: the internal continue-prompt must never enter the queue
-  // (a pre-fix build once leaked it there, and auto-resume would re-send it).
-  if (text.startsWith("You stopped mid-task. Continue working")) return;
-  chat.queue ??= [];
-  const af = activeFile();
-  chat.queue.push({
-    id: crypto.randomUUID(),
-    text,
-    ctx: chips.map((c) => ({ ...c })),
-    imageProvider: chips.some(c => c.dataUrl) && canSeeImages(modelFor(mode)) ? backend(modelFor(mode)) : undefined,
-    currentRef: af && includeCurrent ? relative(state.root!, af.path) : undefined,
-  });
-  chips = [];
-  includeCurrent = true;
-  inputEl.value = "";
-  autosize();
-  renderQueue();
-  render();
-}
+
 
 /** Runs one chat's queued messages (call after a turn ends). Per-chat: the loop
  *  targets `c` and only dispatches when that chat has no active run. */
@@ -1026,6 +1095,7 @@ function queueItems(): Queued[] {
 
 function removeQueued(id: string) {
   chat.queue = queueItems().filter((q) => q.id !== id);
+  saveChats();
   renderQueue();
   render();
 }
@@ -1056,6 +1126,7 @@ function doneEditingQueued(sendNow: boolean, discard = false) {
   }
   restoreDraft(beforeEdit.get(chat));
   beforeEdit.delete(chat);
+  saveChats();
   render();
   if (sendNow && item?.text) void sendQueuedImmediately(chat, item);
   else void runQueued(chat);
@@ -1065,6 +1136,7 @@ function doneEditingQueued(sendNow: boolean, discard = false) {
 async function sendQueuedImmediately(c: Chat, item: Queued) {
   if (!c.queue?.includes(item)) return;
   c.queue = [item, ...c.queue.filter(q => q !== item)];
+  saveChats(c);
   if (chat === c) renderQueue();
   if (!runs.has(c.id)) await runQueued(c);
 }
@@ -1078,6 +1150,7 @@ function moveQueued(id: string, dir: -1 | 1) {
   const [x] = list.splice(idx, 1);
   list.splice(to, 0, x);
   if (editingQueued === idx) editingQueued = to;
+  saveChats();
   renderQueue();
   render();
 }
@@ -1152,10 +1225,11 @@ function renderQueue() {
   }
 }
 
-async function runAgent(modelOverride?: string) {
+async function runAgent(modelOverride?: string, resume?: Child) {
   if (restoring) return toast("Wait for the restore to finish before sending.", "error");
   const root = state.root!;
   const c = chat;
+  saveChats(c);
   const ac = new AbortController();
   runs.set(c.id, ac);
   beginTiming(c.id);
@@ -1163,28 +1237,43 @@ async function runAgent(modelOverride?: string) {
   const claudePath = state.settings["claudeCode.path"];
   const turnStart = c.messages.length;
   const signal = ac.signal;
-  let snapshots: ChatCheckpoints;
-  try { snapshots = await ensureCheckpoints(c); }
+  const progress = startProgress();
+  notices.clear(c.id);
+  const ctx: RunCtx = { c, root, model, cps: {}, approval: null, progress };
+  contexts.set(c, ctx);
+  render();
+  try { ctx.cps = await ensureCheckpoints(c); }
   catch (err) {
+    contexts.delete(c);
     runs.delete(c.id);
+    takeFollowUps(c);
     endTiming(c);
     c.messages.push({ role: "assistant", content: "", error: "Could not load checkpoints. " + String(err) });
+    if (!signal.aborted && root === state.root) notices.report(c.id, "error");
     render();
     return;
   }
-  const ctx: RunCtx = { c, root, cps: snapshots, approval: null };
-  contexts.set(c, ctx);
-  render();
   try {
     // Read explicitly pinned files once per turn, shared by all three chat modes.
     const context = await projectContext(root);
     if (signal.aborted || root !== state.root) return;
-    if (isClaudeModel(model)) await runClaudeChat(ctx, model, signal, context);
-    else {
+    if (resume) {
+      phase(ctx, "tool", "Continuing " + resume.description);
+      const answer = await runChild(resume, ctx, signal);
+      c.messages.push({ role: "assistant", content: answer, replyModel: resume.msgs.at(-1)?.replyModel,
+        error: resume.msgs[0].subStatus === "failed" ? "Subagent failed" : undefined });
+    }
+    const needsMain = !resume || takeFollowUps(c);
+    if (needsMain && isClaudeModel(model)) {
+      do {
+        await runClaudeChat(ctx, model, signal, context);
+      } while (!signal.aborted && root === state.root && takeFollowUps(c));
+    } else if (needsMain) {
       const [skills, commands, hooks] = await Promise.all([loadSkills(root), loadSlashCommands(root), loadHooks(root)]);
       skillsCache = skills;
       slashCache = commands;
       hooksCache = hooks;
+      phase(ctx, "prepare", "Connecting project tools");
       const mcpErrors = await connectMcp(root);
       for (const e of mcpErrors) toast(e, "error");
       const sysByMode = new Map<Mode, string>();
@@ -1196,18 +1285,23 @@ async function runAgent(modelOverride?: string) {
         const allowed = toolNames(m);
         return [...TOOLS.filter((t) => allowed.has(t.function.name)), ...(m === "agent" ? mcpDefs() : [])];
       };
-      await runLoop({
-        c, ctx, msgs: c.messages, sys, model, tools: toolsFor(mode), maxSteps: state.settings["ai.maxSteps"], keepGoing: true,
-        refresh: () => ({ sys: sysByMode.get(mode) ?? sys, tools: toolsFor(mode) }),
-        summary: c,
-      });
+      do {
+        await runLoop({
+          c, ctx, msgs: c.messages, sys, model, tools: toolsFor(mode), maxSteps: state.settings["ai.maxSteps"], keepGoing: true,
+          refresh: () => ({ sys: sysByMode.get(mode) ?? sys, tools: toolsFor(mode) }),
+          summary: c,
+        });
+      } while (!signal.aborted && root === state.root && takeFollowUps(c));
     }
+  } catch (err) {
+    if (!signal.aborted) c.messages.push({ role: "assistant", content: "", replyModel: model, error: String(err) });
   } finally {
     ctx.approval?.resolve(false);
     contexts.delete(c);
     endTiming(c);
     if (isClaudeModel(model)) await hashTouchedFiles(ctx).catch(err => toast("Could not update checkpoint. " + String(err), "error"));
     runs.delete(c.id);
+    takeFollowUps(c);
     if (c !== chat) checkpoints.delete(c);
     const reply = c.messages.slice(turnStart).findLast(m => m.role === "assistant");
     if (reply?.replyModel === model && reply.reportedModel && !reply.error &&
@@ -1216,6 +1310,13 @@ async function runAgent(modelOverride?: string) {
       if (isClaudeModel(model) && model === modelFor(mode)) renderModelOptions();
     }
     if (root === state.root) saveChats(c);
+    if (root === state.root && !signal.aborted) {
+      const decisionNeeded = reply?.tool_calls?.some(t => t.function.name === "propose_plan") ||
+        /^(?:```|~~~)kodu-options\s*$/m.test(reply?.content ?? "");
+      if (reply?.error) notices.report(c.id, "error");
+      else if (decisionNeeded) notices.report(c.id, "decision");
+      else if (!c.queue?.length || queuePaused(c)) notices.report(c.id, "finished");
+    }
     render();
     if (backend(model) === "gateway") bus.emit("ai-cost");
     else if (backend(model) === backend(currentChatModel())) quota.sync();
@@ -1231,18 +1332,27 @@ async function runClaudeChat(ctx: RunCtx, model: string, signal: AbortSignal, co
   const c = ctx.c;
   let ui = c.messages.length - 1;
   while (ui >= 0 && c.messages[ui].role !== "user") ui--;
-  const turn = c.messages[ui];
+  // Closely spaced follow-ups are one provider input, including their attachments.
+  while (ui > 0 && c.messages[ui - 1].role === "user") ui--;
+  const turns = c.messages.at(-1)?.role === "user" ? c.messages.slice(ui) : [];
   const prior = c.messages.slice(0, Math.max(0, ui));
   // A checkpoint restore, edit or gateway-model turn makes the Claude session stale: start fresh with a recap.
   const resume = c.claudeSession && c.claudeAt === ui ? c.claudeSession : undefined;
   const start = c.messages.length;
   try {
+    phase(ctx, "request", "Starting Claude Code");
     await runClaudeTurn({
       root: state.root!, mode, model, msgs: c.messages,
-      text: DESIGN_HINT + context + "\n\n" + (ui === c.messages.length - 1 ? turn?.content ?? "" : "Continue."),
-      images: ui === c.messages.length - 1 && turn?.imageProvider === "claude" ? turn.images : undefined,
+      text: DESIGN_HINT + context + "\n\n" + (turns.length ? turns.map(m => m.content).join("\n\n") : "Continue."),
+      images: turns.flatMap(m => m.imageProvider === "claude" ? m.images ?? [] : []),
       session: resume, history: resume ? undefined : historyText(prior.filter((m) => !m.nudge)),
-      signal, render: scheduleRender,
+      signal, render: scheduleRender, redirected: () => !!c.followUps?.length,
+      activity: (stage, tool) => {
+        if (ctx.approval) return;
+        if (tool) phase(ctx, "tool", actionLabel(tool));
+        else if (stage) phase(ctx, stage === "Writing reply" ? "answer" : "request", "Claude · " + stage);
+        else ctx.progress.lastEvent = Date.now();
+      },
       approveCommand: (id, command) => approveCommand(ctx, id, command),
       approveTool: id => approveTool(ctx, id), track: (path, original) => track(ctx, path, original),
       onSession: (id) => { c.claudeSession = id; },
@@ -1271,7 +1381,7 @@ async function runClaudeChat(ctx: RunCtx, model: string, signal: AbortSignal, co
 async function approveTool(ctx: RunCtx, callId: string): Promise<boolean> {
   if (ctx.approval || ctx.root !== state.root || runs.get(ctx.c.id)?.signal.aborted !== false) return false;
   if (state.settings["ai.autoApproveCommands"] || sessionAllowAll) return true;
-  const ok = await new Promise<{ ok: boolean }>((resolve) => { ctx.approval = { id: callId, resolve: (v) => resolve(typeof v === "object" ? v : { ok: v }) }; render(); });
+  const ok = await requestApproval(ctx, callId);
   ctx.approval = null;
   return ok.ok;
 }
@@ -1323,6 +1433,7 @@ interface ToolDef { type: "function"; function: { name: string; description: str
 
 /** Run-loop options. */
 interface LoopOpts {
+  signal?: AbortSignal;
   /** The chat this run belongs to (run identity, cost accounting). */
   c: Chat;
   /** Per-run context: checkpoints and the approval slot of this chat. */
@@ -1369,7 +1480,11 @@ function todoCompletedCount(msgs: UIMsg[]): number {
  */
 async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, summary = {}, ...fixed }: LoopOpts) {
   let { sys, tools } = fixed;
-  const signal = runs.get(c.id)!.signal;
+  const signal = fixed.signal ?? runs.get(c.id)!.signal;
+  const mainRun = msgs === c.messages;
+  const provider = backend(model);
+  const providerLabel = providerName(provider);
+  const usesCli = provider === "codex" || provider === "gemini";
   const render = onChange ?? (() => scheduleRender());
   const chunk = Math.max(5, maxSteps);
   const ceiling = keepGoing ? Math.max(chunk, state.settings["ai.maxStepsCeiling"] ?? 200) : chunk;
@@ -1378,7 +1493,8 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
   let unproductive = 0; // consecutive steps with no new work (repeat calls / errors)
   let lastCompleted = -1; // todo completed count, to detect task progress
   const seenCalls = new Set<string>(); // signatures of executed tool-call batches
-  while (step < budget) {
+  while (step < budget && !signal.aborted) {
+    if (mainRun) takeFollowUps(c);
     step++;
     if (fixed.refresh) ({ sys, tools } = fixed.refresh());
     const assistant: UIMsg = { replyModel: model, role: "assistant", content: "", tool_calls: [] };
@@ -1391,13 +1507,23 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
     const endThinking = () => { if (tThink && assistant.thinkMs === undefined) assistant.thinkMs = performance.now() - tThink; };
     try {
       // Compaction runs before each request (summary applied, folded further when over budget).
-      const compacted = await compactMessages(msgs, sys, model, summary, msgs === c.messages ? saveChats : undefined);
+      if (mainRun) phase(ctx, "prepare", "Preparing conversation context");
+      const compacted = await compactMessages(msgs, sys, model, summary, mainRun ? () => saveChats(c) : undefined);
       const apiMsgs = apiMessages(compacted, sys, model);
+      if (signal.aborted) break;
+      const limit = usesCli ? cliIdleMs(state.settings["ai.cliIdleMinutes"]) : undefined;
+      if (mainRun) phase(ctx, "request", "Waiting for " + providerLabel, limit);
       await streamChat({ model, messages: apiMsgs, tools, ...cachingOptions() }, (chunk) => {
         if (typeof chunk.model === "string" && chunk.model) assistant.reportedModel = chunk.model;
         if (chunk.usage) usage = chunk.usage;
         const d = chunk.choices?.[0]?.delta;
         if (!d) return;
+        if (mainRun) {
+          if (d.suggestion) assistant.suggestion = suggestionText(d.suggestion);
+          if (d.tool_calls?.length) phase(ctx, "request", providerLabel + " · Preparing actions");
+          else if (d.content && ctx.progress.phase !== "answer") phase(ctx, "answer", providerLabel + " · Writing reply");
+          else ctx.progress.lastEvent = Date.now();
+        }
         const r = d.reasoning ?? d.reasoning_content
           ?? (Array.isArray(d.reasoning_details) ? d.reasoning_details.map((x: any) => x?.text ?? x?.summary ?? "").join("") : undefined);
         if (!tFirst && (d.content || d.tool_calls || r)) tFirst = performance.now();
@@ -1415,9 +1541,16 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
           if (tc.function?.arguments) slot.function.arguments += tc.function.arguments;
         }
         scheduleRender();
-      }, signal);
+      }, signal, stage => {
+        if (!mainRun) return;
+        if (stage) phase(ctx, "request", providerLabel + " · " + stage, limit);
+        else ctx.progress.lastEvent = Date.now();
+      });
     } catch (err) {
-      assistant.error = String((err as Error).message ?? err);
+      if (signal.aborted) break;
+      const message = String((err as Error).message ?? err);
+      assistant.error = /time.?out|timed out/i.test(message) && !message.includes("without CLI output")
+        ? `${providerLabel} request timed out after ${Math.round((performance.now() - t0) / 1000)}s. ${message}` : message;
       const access = accessFromError(assistant.error);
       if (access) setModelAccess(model, access);
       break;
@@ -1449,20 +1582,26 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
     }
 
     // Sub-agent calls are batched: explores run in parallel, generals one at a time.
-    const spawns = assistant.tool_calls.filter((c) => c.function.name === SPAWN_TOOL);
+    const spawns = mainRun && !c.followUps?.length ? assistant.tool_calls.filter(call => call.function.name === SPAWN_TOOL) : [];
+    if (mainRun && spawns.length) phase(ctx, "tool", "Waiting for subagents");
     const spawnResults = spawns.length ? await execSubagents(spawns, assistant, signal, ctx) : new Map<string, string>();
 
     for (const call of assistant.tool_calls) {
       let result: string;
       if (spawnResults.has(call.id)) result = spawnResults.get(call.id)!;
       else if (signal.aborted) result = "Cancelled by the user.";
+      else if (mainRun && c.followUps?.length) result = "Skipped because the user sent new instructions.";
+      else if (!mainRun && !tools.some(t => t.function.name === call.function.name)) result = "Error: unavailable subagent tool.";
       else {
         try {
+          if (mainRun) phase(ctx, "tool", actionLabel(call));
           const pre = await runToolHook("PreToolUse", call);
+          if (signal.aborted || mainRun && c.followUps?.length) throw Error("Stopped before starting this tool.");
           if (pre.blocked) result = `Blocked by a PreToolUse hook.${pre.messages.length ? "\n" + pre.messages.join("\n") : ""}`;
           else {
             result = await execTool(call, msgs === c.messages, ctx);
             if (signal.aborted || state.root !== ctx.root) throw Error("Chat stopped or workspace changed.");
+            if (mainRun && hooksCache.PostToolUse?.length) phase(ctx, "tool", "Running post-tool hooks");
             const post = await runToolHook("PostToolUse", call, shellTool.test(call.function.name) ? cap(result, 30_000) : result);
             if (post.messages.length) {
               const messages = post.messages.join("\n");
@@ -1530,44 +1669,73 @@ ${kind === "explore"
 Finish with a complete, self-contained final answer — the parent sees only that.`;
 }
 
-/** Runs one sub-agent to completion; returns its final answer (and cost) for the parent's tool result. */
-async function runSubagent(call: ToolCall, kind: "explore" | "general", task: string, description: string, parentAssistant: UIMsg, ctx: RunCtx): Promise<string> {
-  const model = state.settings["ai.subagentModel"] || parentAssistant.replyModel || modelFor(mode);
-  const msgs: UIMsg[] = [{ role: "user", content: task }];
-  parentAssistant.subs ??= {};
-  parentAssistant.subs[call.id] = msgs;
-  // Sub-agents share the parent run's context (checkpoints of its chat) but have
-  // no keepGoing: they must return, not stall silently.
-  await runLoop({ c: ctx.c, ctx, msgs, sys: subagentSystem(kind, task), model, tools: subagentTools(kind), maxSteps: state.settings["ai.subagentMaxSteps"], onChange: () => scheduleRender() });
-  const lastText = [...msgs].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
-  const steps = msgs.filter((m) => m.role !== "tool").length;
-  const cost = msgs.reduce((s, m) => s + (m.cost ?? 0), 0);
-  const err = msgs.some((m) => m.error);
-  return `${err ? "Sub-agent hit an error; partial results follow.\n\n" : ""}${lastText || "(the sub-agent produced no final text)"}\n\n[sub-agent: ${description} · ${steps} steps · ${formatCost(cost)}]`;
+type Child = { msgs: UIMsg[]; kind: "explore" | "general"; description: string; model?: string };
+const childRuns = new SubagentRuns();
+
+function childInfo(call: ToolCall, msgs: UIMsg[], model?: string): Child {
+  const a = toolArgs(call);
+  return { msgs, kind: a?.kind === "general" ? "general" : "explore",
+    description: String(a?.description || a?.task || "Subagent").slice(0, 150), model };
 }
 
-/** Runs the spawn_agent calls of one assistant message: explores in parallel, generals sequentially. */
-async function execSubagents(calls: ToolCall[], parentAssistant: UIMsg, signal: AbortSignal, ctx: RunCtx): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  const parsed = calls.map((c) => {
-    let a: any = {};
-    try { a = JSON.parse(c.function.arguments || "{}"); } catch { /* malformed below */ }
-    const kind: "explore" | "general" = a.kind === "general" ? "general" : "explore";
-    return { c, kind, task: String(a.task ?? ""), description: String(a.description ?? "Subagent") };
-  });
-  const runOne = async (p: { c: ToolCall; kind: "explore" | "general"; task: string; description: string }) => {
-    if (signal.aborted) { out.set(p.c.id, "Cancelled by the user."); return; }
-    try {
-      out.set(p.c.id, await runSubagent(p.c, p.kind, p.task, p.description, parentAssistant, ctx));
-    } catch (err) {
-      out.set(p.c.id, `Error: ${(err as Error).message ?? err}`);
+async function runChild(child: Child, ctx: RunCtx, parent: AbortSignal, previous?: Promise<void>): Promise<string> {
+  const { msgs, kind, description } = child;
+  const model = msgs.findLast(m => m.replyModel)?.replyModel || state.settings["ai.subagentModel"] || child.model || ctx.model;
+  const task = msgs[0].content || "";
+  const start = msgs.length;
+  const stopped = "Subagent stopped by the user. Do not restart it without being asked.";
+  delete msgs[0].subStatus;
+  try {
+    const result = await childRuns.run(msgs, parent, async signal => {
+      if (!task) throw Error("Missing subagent task");
+      await runLoop({ c: ctx.c, ctx: { ...ctx, childSignal: signal }, msgs, signal,
+        sys: subagentSystem(kind, task), model, tools: subagentTools(kind),
+        maxSteps: state.settings["ai.subagentMaxSteps"], onChange: scheduleRender });
+      const batch = msgs.slice(start);
+      const last = batch.findLast(m => m.role === "assistant");
+      const cost = batch.reduce((s, m) => s + (m.cost ?? 0), 0);
+      const steps = batch.filter(m => m.role === "assistant").length;
+      const status = last?.error ? "failed" : last?.tool_calls?.length || !last?.content ? "limit" : "done";
+      msgs[0].subStatus = status;
+      const answer = status === "failed" ? "Error: " + last?.error : status === "limit"
+        ? "Subagent stopped before a final answer. Review its progress and continue if needed." : last?.content;
+      return answer + "\n\n[sub-agent: " + description + " · " + steps + (steps === 1 ? " step" : " steps") + (cost ? " · " + formatCost(cost) : "") + "]";
+    }, scheduleRender, previous);
+    if (result !== undefined) return result;
+  } catch (err) {
+    if (!parent.aborted && (err as Error).name !== "AbortError") {
+      msgs[0].subStatus = "failed";
+      msgs.push({ role: "assistant", content: "", error: String(err) });
+      return "Error: " + String(err);
     }
-    scheduleRender();
-  };
-  const explores = parsed.filter((p) => p.kind === "explore" && p.task);
-  const generals = parsed.filter((p) => p.kind === "general" && p.task);
-  await Promise.all([...explores.map(runOne), generals.reduce((chain, p) => chain.then(() => runOne(p)), Promise.resolve() as Promise<void>)]);
+  } finally { scheduleRender(); }
+  msgs[0].subStatus = "stopped";
+  return stopped;
+}
+
+/** Register the entire batch up front. Readers can overlap, editors wait for the preceding editor. */
+async function execSubagents(calls: ToolCall[], parent: UIMsg, signal: AbortSignal, ctx: RunCtx) {
+  const out = new Map<string, string>();
+  const subs = parent.subs = Object.create(null) as Record<string, UIMsg[]>;
+  let previous: Promise<void> | undefined;
+  await Promise.all(calls.map(call => {
+    const msgs = subs[call.id] = [{ role: "user", content: String(toolArgs(call)?.task ?? "") }];
+    const child = childInfo(call, msgs, parent.replyModel);
+    const edit = child.kind === "general";
+    const done = runChild(child, ctx, signal, edit ? previous : undefined).then(result => { out.set(call.id, result); });
+    if (edit) previous = done;
+    return done;
+  }));
   return out;
+}
+
+function continueChild(child: Child) {
+  if (running() || restoring || !state.root || !childrenOf(chat).some(row => row.msgs === child.msgs)) return;
+  if (child.kind === "general" && mode !== "agent") return toast("Switch to Agent mode to continue an editing subagent.");
+  repairMessages(child.msgs);
+  child.msgs.push({ role: "user", display: "Continue from saved progress", content: "Continue the original task from the saved progress. Check the current files before editing. Report remaining work or confirm completion." });
+  chat.messages.push({ role: "user", id: crypto.randomUUID(), content: "Continue subagent — " + child.description });
+  void runAgent(undefined, child);
 }
 
 function stop() {
@@ -1727,7 +1895,7 @@ function render() {
   // A turn is the user message, or the run of assistant steps (thinking, tool calls, text) between two user messages.
   // A provider may reuse tool IDs in a later turn. Keep evidence with its own calls.
   const turns: { turn: UIMsg[]; results: Map<string, UIMsg> }[] = [];
-  for (const m of chat.messages) {
+  for (const m of chat.followUps?.length ? [...chat.messages, ...chat.followUps] : chat.messages) {
     if (m.nudge) continue;
     const cur = turns[turns.length - 1];
     if (m.role === "tool") {
@@ -1741,41 +1909,40 @@ function render() {
   for (const { turn, results } of turns) {
     const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.reportedModel, m.cost, m === last, !!running(),
       JSON.stringify(m.tool_calls?.map((t) => [t.function.arguments.length, results.get(t.id)?.content?.length, expanded.has(t.id), pendingApproval()?.id === t.id, changes.has(toolPathKey(t)), latestCallId(t.function.name) === t.id, m.subs?.[t.id]?.length])), subsSig(m), m.id ? `${cps[m.id]?.length ?? 0}:${cpsGen}` : 0].join("|")).join("||")
-      + "#" + expanded.size;
+      + "#" + expanded.size + (modeSwitchDeadline.size && turn.includes(last) ? ":" + Math.floor(Date.now() / 1000) : "");
     const cached = msgCache.get(turn[0]);
     if (cached && cached.sig === sig) { els.push(cached.el); continue; }
     const el = turn[0].role === "user" ? userEl(turn[0]) : assistantTurnEl(turn, results, last, subsOf(turn));
     msgCache.set(turn[0], { sig, el });
     els.push(el);
   }
-  // The "Working…" pill is a stable element updated in place, so it doesn't
-  // churn the DOM (and eat clicks) on every streaming frame.
-  if (running() && (last?.role !== "assistant" || (!last.content && !last.reasoning && !last.tool_calls?.length) || pendingApproval())) {
-    const q = queueItems().length;
-    const waiting = !!pendingApproval();
-    const label = waiting ? "Waiting for your approval" : q ? "Working · " + q + " queued" : "Working";
-    if (thinkingEl.textContent !== label) {
-      thinkingEl.replaceChildren(waiting ? icon("bell") : workWave(), label);
-    }
-    thinkingEl.classList.remove("hidden");
-    els.push(thinkingEl);
-  }
+  // Keep the status independent of scroll position and the transcript cache.
+  renderRunStatus();
   // Only rewrite the DOM when something actually changed: re-applying identical
   // children detaches/re-attaches nodes and cancels clicks that are in flight
   // (mousedown on Stop/Accept, then the node moved before mouseup).
+  if (subView && (pendingApproval() || !childrenOf(chat).some(r => r.msgs === subView?.msgs))) subView = null;
+  notices.sync();
+  renderRoster();
+  renderChildHeader();
   if (subView) {
-    const view = subagentView(subView);
-    if (!sameChildren(messagesEl, [view])) messagesEl.replaceChildren(view);
+    const prev = messagesEl.querySelector<HTMLElement>(".sub-view-body");
+    const msgs = subView.msgs;
+    const end = msgs.at(-1);
+    const sig = [msgKey(msgs), childStatus(msgs), msgs.length, end?.content?.length, end?.reasoning?.length,
+      end?.error, end?.tool_calls?.map(t => t.function.arguments.length), expanded.size].join("|");
+    if (prev?.dataset.sig !== sig) {
+      const pos = prev?.scrollTop ?? 0;
+      const follow = !prev || prev.scrollHeight - pos - prev.clientHeight < 36;
+      const body = subagentView(subView);
+      body.dataset.sig = sig;
+      messagesEl.replaceChildren(body);
+      body.scrollTop = follow ? body.scrollHeight : pos;
+    }
   } else if (!sameChildren(messagesEl, els)) messagesEl.replaceChildren(...els);
   if (planTab) renderPlanTab();
   if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-  const ic = running() ? "debug-stop" : "send";
-  if (sendBtn.dataset.ic !== ic) {
-    sendBtn.replaceChildren(icon(ic));
-    sendBtn.dataset.ic = ic;
-    sendBtn.title = running() ? "Stop (Esc)" : "Send (Enter)";
-    sendBtn.classList.toggle("stop", !!running());
-  }
+  updateSendButton();
   renderModeSeg();
   activity.update();
   updateCompactHint();
@@ -1783,6 +1950,16 @@ function render() {
   renderChatTabs();
   renderQueue();
   renderChips();
+}
+
+function updateSendButton() {
+  const ic = running() && !inputEl.value.trim() ? "debug-stop" : "send";
+  if (sendBtn.dataset.ic !== ic) {
+    sendBtn.replaceChildren(icon(ic));
+    sendBtn.dataset.ic = ic;
+    sendBtn.title = ic === "debug-stop" ? "Stop (Esc)" : "Send (Enter)";
+    sendBtn.classList.toggle("stop", ic === "debug-stop");
+  }
 }
 
 /** Chat ids whose tab was closed by the user (the chat itself stays in history). */
@@ -1825,15 +2002,18 @@ function renderChatTabs() {
   }
   const reveal = chatTabsEl.dataset.active !== chat.id;
   chatTabsEl.dataset.active = chat.id;
-  const sig = tabs.map((c) => `${c.id}:${c.title}:${runs.has(c.id) ? 1 : 0}:${c.id === chat.id ? 1 : 0}`).join("|");
+  const sig = tabs.map((c) => `${c.id}:${c.title}:${runs.has(c.id) ? 1 : 0}:${c.id === chat.id ? 1 : 0}:${notices.kind(c.id) ?? ""}`).join("|");
   if (chatTabsEl.dataset.sig === sig) return;
   chatTabsEl.dataset.sig = sig;
   clear(chatTabsEl);
   for (const c of tabs) {
     const active = c.id === chat.id;
     const busy = runs.has(c.id); // any running tab shows ●, not just the visible one
-    const tab = h("div", { class: `chat-tab ${active ? "active" : ""}`, title: label(c) },
-      h("span", { class: "chat-tab-label", onclick: () => switchChat(c) }, label(c) + (busy ? " ●" : "")),
+    const notice = notices.kind(c.id);
+    const status = notice === "decision" ? "Needs your input" : notice === "error" ? "Stopped with an error" : notice ? "New reply" : "";
+    const tab = h("div", { class: `chat-tab ${active ? "active" : ""}`, title: label(c) + (status && " · " + status) },
+      h("span", { class: "chat-tab-label", onclick: () => switchChat(c) },
+        notice && h("span", { class: "chat-unread " + notice, "aria-label": status }, notice === "finished" ? "● " : "! "), label(c) + (busy && !notice ? " ●" : "")),
       h("button", { class: "chat-tab-close", "aria-label": "Close chat tab · " + label(c), title: "Close tab (chat is kept in history)",
         onclick: (e: MouseEvent) => { e.stopPropagation(); closeChatTab(c); } }, icon("close")));
     tab.dataset.id = c.id;
@@ -1890,11 +2070,11 @@ function renderChatTabs() {
 function switchChat(c: Chat) {
   suspendDesigns();
   closeHistory();
+  if (c === chat && subView) return backToChat();
   if (c.id === chat.id) return;
   subView = null;
   setTabClosed(c.id, false); // opening a chat (from history or a queue) shows its tab again
   drafts.set(chat, captureDraft());
-  saveChats();
   chat = c;
   showCheckpoints();
   restoreDraft();
@@ -1912,6 +2092,7 @@ function switchChat(c: Chat) {
 function closeChatTab(c: Chat) {
   const index = tabOrder.indexOf(c.id);
   if (index < 0) return;
+  notices.clear(c.id);
   const isEmpty = !c.messages.length && !c.queue?.length;
   if (isEmpty) {
     chats = chats.filter((x) => x.id !== c.id);
@@ -1935,7 +2116,7 @@ function closeChatTab(c: Chat) {
 function subsSig(m: UIMsg): string {
   const subs = m.subs;
   if (!subs) return "";
-  return Object.entries(subs).map(([id, msgs]) => `${id}:${msgs.length}:${msgs[msgs.length - 1]?.content?.length ?? 0}`).join(",");
+  return Object.entries(subs).map(([id, msgs]) => id + ":" + childStatus(msgs)).join(",");
 }
 
 function toolPathKey(t: ToolCall) {  try {
@@ -2099,11 +2280,11 @@ async function restoreCheckpoint(m: UIMsg) {
 }
 
 // Read-only "exploration" steps are folded together with thinking into one collapsible line.
-const EXPLORE_TOOLS = new Set(["list_dir", "read_file", "search_files", "find_files", "open_preview", "preview_console", "get_problems", "codebase_search", "web_search", "web_fetch", "job_read", "job_list", "load_skill"]);
-// File edits fold into their own group ("Edited 3 files") so chat isn't spammed by per-file cards.
+// Include routine commands, edits and task updates. Plans and decisions need their own controls.
 const EDIT_TOOLS = new Set(["edit_file", "write_file", "delete_file"]);
 
 type ProcItem =
+  | { kind: "update"; key: string; text: string; active: false }
   | { kind: "think"; key: string; m: UIMsg; active: boolean }
   | { kind: "tool"; key: string; t: ToolCall; result?: UIMsg; active: boolean };
 
@@ -2139,15 +2320,18 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
     h("div", { class: "msg-avatar ai" }, icon("sparkle")),
     main);
   let group: ProcItem[] = [];
+  const currentTurn = msgs.includes(last) || msgs.some(m => m.tool_calls?.some(t => results.get(t.id) === last));
   const flush = () => {
-    if (group.length) main.append(processGroup(group, subs));
+    if (group.length) main.append(processGroup(group, subs, currentTurn && !!running()));
     group = [];
   };
   for (const m of msgs) {
     const live = !!running() && m === last;
     if (m.nudge) continue; // internal nudges saved by older versions stay hidden
     if (m.reasoning) group.push({ kind: "think", key: "think:" + msgKey(m), m, active: live && m.thinkMs === undefined });
-    if (m.content) {
+    if (m.content && m.tool_calls?.length && m.content.length <= 500 && !/^(?:```|~~~)/m.test(m.content)) {
+      group.push({ kind: "update", key: "update:" + msgKey(m), text: m.content, active: false });
+    } else if (m.content) {
       flush();
       const body = h("div", { class: "md" });
       body.innerHTML = md.parse(m.content) as string;
@@ -2173,15 +2357,10 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
       // A call waiting for approval (e.g. a read outside the workspace) gets its own card:
       // folded into a collapsed group, its buttons would be hidden.
       const awaiting = pendingApproval()?.id === t.id;
-      if (awaiting) {
+      if (awaiting || t.function.name === "propose_plan" || t.function.name === SPAWN_TOOL) {
         flush();
         main.append(toolCard(t, result, live, subs));
-      } else if (EXPLORE_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running() });
-      else if (EDIT_TOOLS.has(t.function.name)) group.push({ kind: "tool", key: t.id, t, result, active: !result && !!running() });
-      else {
-        flush();
-        main.append(toolCard(t, result, live, subs));
-      }
+      } else group.push({ kind: "tool", key: t.id, t, result, active: !result && currentTurn && !!running() });
     }
     if (m.error) {
       flush();
@@ -2215,7 +2394,6 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
   }
   flush();
   const endpoint = msgs[msgs.length - 1];
-  const currentTurn = msgs.includes(last) || msgs.some(m => m.tool_calls?.some(t => results.get(t.id) === last));
   if (!running() || !currentTurn) {
     const card = verificationCard(k(state.root ?? ""), msgs, results, path => {
       const file = state.root && !path.split(/[\\/]/).includes("..") && resolveInRoot(state.root, path);
@@ -2241,84 +2419,60 @@ function toolArgs(t: ToolCall): any {
   try { return JSON.parse(t.function.arguments || "{}"); } catch { return {}; }
 }
 
-function activeLabel(it: ProcItem): string {
-  if (it.kind === "think") return "Thinking";
-  const a = toolArgs(it.t);
-  const short = (s: unknown) => { const v = String(s ?? ""); return v.length > 50 ? "…" + v.slice(-49) : v; };
-  switch (it.t.function.name) {
-    case "list_dir": return `Listing ${short(a.path || ".")}`;
-    case "read_file": return a.path ? `Reading ${short(a.path)}` : "Reading";
-    case "search_files": return a.query ? `Searching ${short(a.query)}` : "Searching";
-    case "find_files": return a.pattern ? `Finding ${short(a.pattern)}` : "Finding files";
-    case "open_preview": return "Opening preview";
-    case "web_search": return `Searching the web for “${short(a.query)}”`;
-    case "web_fetch": return `Fetching ${short((a.url ?? "").replace(/^https?:\/\//, ""))}`;
-    case "job_read": return `Reading job ${a.id ?? ""} output`;
-    case "job_list": return "Listing background jobs";
-    case "load_skill": return `Loading skill ${short(a.name)}`;
-    case "edit_file": return a.path ? `Editing ${short(a.path)}` : "Editing";
-    case "write_file": return a.path ? `Writing ${short(a.path)}` : "Writing";
-    case "delete_file": return a.path ? `Deleting ${short(a.path)}` : "Deleting";
-    default: return "Checking preview";
-  }
-}
-
-function processSummary(items: ProcItem[]): string {
-  const parts: string[] = [];
-  const thinks = items.filter((i): i is Extract<ProcItem, { kind: "think" }> => i.kind === "think");
-  if (thinks.length) {
-    const ms = thinks.reduce((s, i) => s + (i.m.thinkMs ?? 0), 0);
-    parts.push(ms ? `Thought for ${formatDuration(ms)}` : "Thought");
-  }
-  const count = (names: string[]) => items.filter((i) => i.kind === "tool" && names.includes(i.t.function.name)).length;
-  const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
-  const files = count(["read_file"]), searches = count(["search_files", "find_files"]), dirs = count(["list_dir"]), previews = count(["open_preview", "preview_console"]);
-  const explored = [files && plural(files, "file"), searches && plural(searches, "search", "searches"), dirs && plural(dirs, "folder")].filter(Boolean);
-  if (explored.length) parts.push((parts.length ? "explored " : "Explored ") + explored.join(", "));
-  if (previews) parts.push((parts.length ? "checked " : "Checked ") + "the preview");
-  const web = count(["web_search"]), fetches = count(["web_fetch"]);
-  if (web || fetches) {
-    const bits = [web && plural(web, "web search"), fetches && plural(fetches, "page", "pages")].filter(Boolean);
-    parts.push((parts.length ? "" : "Searched ") + bits.join(", "));
-  }
-  const edits = items.filter((i): i is Extract<ProcItem, { kind: "tool" }> => i.kind === "tool" && EDIT_TOOLS.has(i.t.function.name));
-  if (edits.length) {
-    const paths = new Set<string>();
-    for (const e of edits) { const p = toolArgs(e.t).path; if (p) paths.add(String(p).split(/[\\/]/).pop()!); }
-    const created = edits.filter((i) => i.t.function.name === "write_file" && !(i.result?.content ?? "").startsWith("Overwrote")).length;
-    const deleted = edits.filter((i) => i.t.function.name === "delete_file").length;
-    const label = created && !deleted ? `Created ${created} file${created > 1 ? "s" : ""}` : deleted && !created ? `Deleted ${deleted} file${deleted > 1 ? "s" : ""}` : `Edited ${edits.length} file${edits.length > 1 ? "s" : ""}`;
-    parts.push(label + (paths.size && paths.size <= 3 ? ` (${[...paths].join(", ")})` : ""));
-  }
-  return parts.join(", ");
-}
-
-/** Whether any edit in the group changed files the review bar still tracks (→ show the Review hint). */
-function firstReviewedEdit(items: ProcItem[]): Extract<ProcItem, { kind: "tool" }> | undefined {
-  return items.find((i): i is Extract<ProcItem, { kind: "tool" }> => i.kind === "tool" && EDIT_TOOLS.has(i.t.function.name) && changes.has(toolPathKey(i.t)));
-}
-
-function processGroup(items: ProcItem[], subs?: Record<string, UIMsg[]>) {
+function processGroup(items: ProcItem[], subs: Record<string, UIMsg[]> | undefined, live: boolean) {
+  if (items.length === 1 && items[0].kind === "update") return h("div", { class: "turn-update" }, items[0].text);
   const key = "grp:" + items[0].key;
   const isOpen = expanded.has(key);
-  const active = items.find((i) => i.active);
-  const failed = items.some((i) => i.kind === "tool" && i.result && /^(Error|The user declined|Cancelled)/.test(i.result.content ?? ""));
-  const reviewable = firstReviewedEdit(items);
-  const head = h("div", { class: "proc-head", onclick: () => { isOpen ? expanded.delete(key) : expanded.add(key); render(); } },
-    active ? (pendingApproval() ? icon("bell") : workWave()) : icon(isOpen ? "chevron-down" : "chevron-right"),
-    h("span", { class: `proc-label${active ? " active" : ""}` }, active ? activeLabel(active) + "…" : processSummary(items)),
-    failed && !active ? icon("warning", "err") : null,
-    reviewable ? h("button", { class: "btn small", onclick: (e: MouseEvent) => { e.stopPropagation(); const c = changes.get(toolPathKey(reviewable.t)); if (c) void reviewChange(c); } }, icon("diff"), " Review") : null);
-  const box = h("div", { class: "proc" }, head);
-  const thinking = active?.kind === "think" ? active.m.reasoning ?? "" : "";
-  if (thinking && !isOpen) {
-    const tail = thinking.replace(/\s+/g, " ").trim();
-    box.append(h("div", { class: "proc-peek" }, tail.length > 240 ? "…" + tail.slice(-240) : tail));
+  const tools = items.filter((i): i is Extract<ProcItem, { kind: "tool" }> => i.kind === "tool");
+  const latest = tools.findLast(i => i.t.function.name === "todo_write");
+  const todos = latest && toolArgs(latest.t)?.todos;
+  const tasks = Array.isArray(todos) ? todos.filter(t => t && typeof t.content === "string") : [];
+  const task = tasks.find(t => t.status === "in_progress");
+  const performed = tools.filter(i => !i.result?.content?.startsWith("Skipped because"));
+  const commands = performed.filter(i => shellTool.test(i.t.function.name) || i.t.function.name === "job_start");
+  const edited = performed.filter(i => EDIT_TOOLS.has(i.t.function.name));
+  const review = edited.find(i => changes.has(toolPathKey(i.t)));
+  const other = performed.length - commands.length - edited.length - performed.filter(i => i.t.function.name === "todo_write").length;
+  const failed = tools.filter(i => {
+    if (!i.result) return false;
+    const out = i.result.content ?? "";
+    return /^(Error|The user declined|Cancelled|The command hit the .*? timeout)/.test(out)
+      || shellTool.test(i.t.function.name) && evidenceFor(i.t, i.result)?.status === "Failed";
+  });
+  const timedOut = failed.findLast(i => i.result?.content?.startsWith("The command hit the "));
+  const duration = items.reduce((n, i) => i.kind === "think" ? n + (i.m.thinkMs ?? 0) : n, 0);
+  const count = (n: number, noun: string) => n ? n + " " + noun + (n === 1 ? "" : "s") : "";
+  const parts = [
+    count(commands.length, "command"), count(edited.length, "edit"),
+    tasks.length ? tasks.filter(t => t.status === "completed").length + "/" + tasks.length + " tasks" : "",
+    count(other, "tool call"), tools.length > performed.length ? (tools.length - performed.length) + " skipped" : "",
+    duration ? formatDuration(duration) : "",
+  ].filter(Boolean);
+  const label = parts.join(" · ") || (latest ? "Task updates" : "Activity");
+  const box = h("div", { class: "proc" });
+  const update = items.findLast(i => i.kind === "update");
+  if (live && !isOpen) {
+    const text = update?.kind === "update" ? update.text : task?.content;
+    if (text) box.append(h("div", { class: "turn-update" }, text));
   }
+  const summary = h("button", { class: "proc-head", title: label, "aria-expanded": String(isOpen),
+    onclick: () => { isOpen ? expanded.delete(key) : expanded.add(key); render(); } },
+    icon(isOpen ? "chevron-down" : "chevron-right"),
+    h("span", { class: "proc-label" }, label),
+    failed.length > 0 && h("span", { class: "proc-warning" }, icon("warning"), timedOut ? "Timed out" : count(failed.length, "issue")));
+  box.append(h("div", { class: "proc-summary" }, summary, review && h("button", { class: "btn small", onclick: () => {
+    const change = changes.get(toolPathKey(review.t));
+    if (change) void reviewChange(change);
+  } }, icon("diff"), " Review")));
+  if (timedOut && !isOpen) box.append(h("div", { class: "turn-timeout" }, timedOut.result!.content!.split("\n", 1)[0]));
   if (isOpen) {
-    box.append(h("div", { class: "proc-body" }, ...items.map((i) => i.kind === "think"
-      ? h("div", { class: "proc-think" }, i.m.reasoning ?? "")
-      : toolCard(i.t, i.result, !!running(), subs))));
+    const body = h("div", { class: "proc-body" });
+    for (const i of items) {
+      if (i.kind === "think") body.append(h("div", { class: "proc-think" }, i.m.reasoning ?? ""));
+      else if (i.kind === "update") body.append(h("div", { class: "turn-update" }, i.text));
+      else body.append(toolCard(i.t, i.result, live, subs));
+    }
+    box.append(body);
   }
   return box;
 }
@@ -2349,7 +2503,7 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
   const failed = out.startsWith("Error") || out.startsWith("The user declined") || out.startsWith("Cancelled")
     || commandStatus === "Failed" || commandStatus === "Timed out";
   const awaiting = pendingApproval()?.id === t.id;
-  const status = result ? (failed ? "error" : "done") : awaiting ? "approval" : live || running() ? "running" : "cancelled";
+  const status = out.startsWith("Skipped because") ? "cancelled" : result ? (failed ? "error" : "done") : awaiting ? "approval" : live || running() ? "running" : "cancelled";
   const path = a.path ? String(a.path) : "";
   let ic = "tools", label: (Node | string)[] = [name];
   const code = (s: string) => h("code", null, s);
@@ -2366,8 +2520,7 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
     }
     case "write_file": ic = "new-file"; label = [out.startsWith("Overwrote") ? "Rewrote " : "Created ", code(path), " ", h("span", { class: "add" }, `+${String(a.content ?? "").split("\n").length}`)]; break;
     case "delete_file": ic = "trash"; label = ["Deleted ", code(path)]; break;
-    case "run_command": ic = "terminal"; label = ["Ran ", code(String(a.command ?? "").slice(0, 120))]; break;
-    case "shell_exec": ic = "terminal"; label = ["Ran in shell ", code(String(a.command ?? "").slice(0, 120))]; break;
+    case "run_command": case "shell_exec": ic = "terminal"; label = [awaiting ? "Run " : !result ? "Running " : "Command · ", code(String(a.command ?? "").slice(0, 120))]; break;
     case "shell_reset": ic = "terminal"; label = ["Restarted the shell"]; break;
     case "job_start": ic = "terminal"; label = ["Started background job ", code(String(a.command ?? "").slice(0, 120))]; break;
     case "job_read": ic = "terminal"; label = ["Read job ", code(String(a.id ?? ""))]; break;
@@ -2395,7 +2548,7 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
   const cat = failed ? "error"
     : EDIT_TOOLS.has(name) ? "edits"
     : name === "run_command" ? "command"
-    : name === "open_preview" || name === "preview_console" || name === "web_search" || name === "web_fetch" ? "preview"
+    : name === "open_preview" || name === "preview_console" || name === "web_search" || name === "web_fetch" ? "web-tool"
     : "";
   const toggle = () => { isOpen ? expanded.delete(t.id) : expanded.add(t.id); render(); };
   const card = h("div", { class: `tool-card ${status} ${cat}` },
@@ -2430,71 +2583,145 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
   return card;
 }
 
-/** Card for a spawn_agent call: always a single line (Cursor-style). Clicking
- *  opens the transcript in its own editor-area tab; the tab live-updates while the sub-agent streams. */
-function subagentCard(t: ToolCall, a: any, result: UIMsg | undefined, subs?: Record<string, UIMsg[]>) {
-  const description = String(a.description ?? "Subagent");
-  const kind = a.kind === "general" ? "general" : "explore";
-  const msgs = subs?.[t.id];
-  const out = result?.content ?? "";
-  const failed = out.startsWith("Error") || out.startsWith("Cancelled");
-  const steps = msgs?.filter((m) => m.role !== "tool").length ?? 0;
-  const cost = msgs?.reduce((s, m) => s + (m.cost ?? 0), 0) ?? 0;
-  const active = !result && !!running();
-  const summary = active
-    ? (kind === "explore" ? "Researching" : "Working")
-    : `${failed ? "Failed . " : ""}${steps} step${steps === 1 ? "" : "s"}${cost ? " . " + formatCost(cost) : ""}`;
-  const cid = chat.id;
-  return h("div", { class: `tool-card subagent-card ${result ? (failed ? "error" : "done") : "running"} ${failed ? "error" : ""}` },
-    h("div", { class: "tool-head", onclick: () => void openSubagentTab(cid, t.id, description, kind, msgs, out) },
-      icon("hubot", "tool-icon"),
-      h("span", { class: "tool-label" }, `Subagent: ${description} `, h("span", { class: "muted" }, `(${kind}) . ${summary}`)),
-      h("span", { class: "spacer" }),
-      active ? icon("loading", "codicon-modifier-spin") : failed ? icon("error", "err") : result ? icon("check", "ok") : icon("circle-slash"),
-      icon("chevron-right")));
-}
+let subView: Child | null = null;
+let roster: HTMLElement;
+const rosterOpen = new WeakMap<Chat, boolean>();
 
-/** The sub-agent transcript shown in the chat panel in place of the message list (null = chat view). */
-let subView: { cid: string; callId: string; description: string; kind: string; msgs: UIMsg[] | undefined; out: string } | null = null;
-
-/** Opens one sub-agent run's transcript inside the chat panel (live while its chat is running). */
-function openSubagentTab(cid: string, callId: string, description: string, kind: string, msgs: UIMsg[] | undefined, out: string) {
-  subView = { cid, callId, description, kind, msgs, out };
-  render();
-}
-
-/** Chat-panel view of one sub-agent run; replaces the message list until closed. */
-function subagentView(v: NonNullable<typeof subView>): HTMLElement {
-  const live = runs.has(v.cid);
-  const body = h("div", { class: "sub-view-body" });
-  if (!v.msgs?.length) {
-    body.append(h("div", { class: "muted", style: "padding:8px 2px" }, "(no transcript recorded for this sub-agent)"));
-    if (v.out) {
-      const el = h("div", { class: "md" });
-      el.innerHTML = md.parse(v.out) as string;
-      body.append(el);
-    }
-  } else {
-    const results = new Map(v.msgs.filter(m => m.role === "tool").map(m => [m.tool_call_id, m]));
-    for (const m of v.msgs) {
-      if (m.role === "user") continue;
-      if (m.role === "assistant" && m.reasoning) body.append(h("div", { class: "proc-think" }, m.reasoning));
-      if (m.role === "assistant" && m.content) {
-        const el = h("div", { class: "md" });
-        el.innerHTML = md.parse(m.content) as string;
-        body.append(el);
-      }
-      for (const tc of m.tool_calls ?? []) body.append(toolCard(tc, results.get(tc.id), false));
+function childrenOf(c: Chat) {
+  const rows: Child[] = [];
+  for (const m of c.messages) {
+    if (!m.subs) continue;
+    for (const t of m.tool_calls ?? []) {
+      const msgs = m.subs[t.id];
+      if (t.function.name === SPAWN_TOOL && Array.isArray(msgs) && msgs.length) rows.push(childInfo(t, msgs, m.replyModel));
     }
   }
-  return h("div", { class: "sub-view" },
-    h("div", { class: "sub-view-head" },
-      iconButton("arrow-left", "Back to chat", () => { subView = null; render(); }),
-      icon("hubot"), h("span", { class: "sub-view-title" }, `Subagent: ${v.description}`),
-      h("span", { class: "muted small" }, ` (${v.kind})`),
-      h("span", { class: "spacer" }),
-      live ? icon("loading", "codicon-modifier-spin") : null),
-    body);
+  return rows.reverse();
+}
+
+function childStatus(msgs: UIMsg[]) {
+  const live = childRuns.state(msgs);
+  if (live) return live;
+  switch (msgs[0]?.subStatus) {
+    case "failed": return "Failed";
+    case "stopped": return "Stopped";
+    case "limit": return "Paused";
+    case "done": return "Done";
+  }
+  const last = msgs.at(-1);
+  return last?.error ? "Failed" : last?.role === "assistant" && last.content && !last.tool_calls?.length ? "Done" : "Interrupted";
+}
+
+function childAction(row: Child) {
+  const live = childRuns.state(row.msgs);
+  const btn = h("button", { class: "btn small", onclick: () => {
+    if (live) { childRuns.stop(row.msgs); render(); }
+    else continueChild(row);
+  } }, live ? "Stop" : "Continue");
+  btn.disabled = live === "Stopping" || (!live && !!running());
+  btn.title = live ? "Stop just this subagent" : running() ? "Continue once this chat is idle" : "Resume this subagent with its saved context";
+  return btn;
+}
+
+function openChild(row: Child) {
+  subView = row;
+  render();
+  childHeader.querySelector("button")?.focus({ preventScroll: true });
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+let childHeader: HTMLElement;
+function backToChat() {
+  subView = null;
+  render();
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  inputEl.focus();
+}
+
+// Keep navigation outside the scrollable transcript, mounted throughout streaming.
+function renderChildHeader() {
+  childHeader.classList.toggle("hidden", !subView);
+  if (!subView) { delete childHeader.dataset.sig; return; }
+  const v = subView;
+  const sig = msgKey(v.msgs) + childStatus(v.msgs) + !!running();
+  if (childHeader.dataset.sig === sig) return;
+  childHeader.dataset.sig = sig;
+  childHeader.replaceChildren(h("button", { class: "btn small", title: "Back to chat (Esc)", onclick: backToChat },
+    icon("arrow-left"), " Back to chat"),
+    h("span", { class: "sub-view-title", title: v.description }, v.description),
+    h("span", { class: "muted small" }, childStatus(v.msgs)), childAction(v));
+}
+
+function renderRoster() {
+  const rows = childrenOf(chat);
+  const active = rows.filter(r => childRuns.state(r.msgs)).length;
+  const open = rosterOpen.get(chat) ?? active > 0;
+  const sig = [chat.id, open, !!running(), ...rows.map(r => msgKey(r.msgs) + childStatus(r.msgs) + r.msgs.length)].join("|");
+  if (roster.dataset.sig === sig) return;
+  roster.dataset.sig = sig;
+  roster.classList.toggle("hidden", !rows.length);
+  if (!rows.length) return roster.replaceChildren();
+  const head = h("button", { class: "agents-toggle", "aria-expanded": String(open),
+    onclick: () => { rosterOpen.set(chat, !open); renderRoster(); } },
+    icon(open ? "chevron-down" : "chevron-right"), icon("hubot"), "Subagents · " + rows.length,
+    active ? h("span", { class: "agents-active" }, active + " active") : null);
+  const list = h("div", { class: "agents-list" });
+  if (open) for (const row of rows.sort((a, b) => Number(!!childRuns.state(b.msgs)) - Number(!!childRuns.state(a.msgs)))) {
+    const status = childStatus(row.msgs);
+    const steps = row.msgs.filter(m => m.role === "assistant").length;
+    const latest = row.msgs.findLast(m => m.tool_calls?.length)?.tool_calls?.at(-1);
+    const detail = status === "Running" && latest && row.msgs.at(-1)?.role === "assistant" ? actionLabel(latest) : row.kind;
+    list.append(h("div", { class: "agent-row" },
+      h("button", { class: "agent-link", title: row.description, onclick: () => openChild(row) },
+        h("strong", null, row.description), h("small", null, status + " · " + steps + (steps === 1 ? " step · " : " steps · ") + detail)),
+      childAction(row)));
+  }
+  const scroll = roster.lastElementChild?.scrollTop ?? 0;
+  roster.replaceChildren(head, list);
+  list.scrollTop = scroll;
+}
+
+function subagentCard(t: ToolCall, a: any, result: UIMsg | undefined, subs?: Record<string, UIMsg[]>) {
+  const msgs = subs?.[t.id];
+  const row = msgs?.length ? childInfo(t, msgs) : undefined;
+  const status = row ? childStatus(row.msgs) : result ? "No transcript" : "Preparing";
+  const btn = h("button", { class: "tool-head", title: row?.description ?? result?.content ?? "",
+    onclick: () => { if (row) openChild(row); } }, icon("hubot", "tool-icon"),
+    h("span", { class: "tool-label" }, row?.description ?? String(a?.description || "Subagent")),
+    h("span", { class: "spacer" }), status, row ? icon("chevron-right") : null);
+  btn.disabled = !row;
+  return h("div", { class: "tool-card subagent-card" }, btn);
+}
+
+function subagentView(v: Child) {
+  const live = !!childRuns.state(v.msgs);
+  const body = h("div", { class: "sub-view-body" });
+  const results = new Map(v.msgs.filter(m => m.role === "tool").map(m => [m.tool_call_id, m]));
+  let items: ProcItem[] = [];
+  const flush = () => {
+    if (items.length) body.append(processGroup(items, undefined, live));
+    items = [];
+  };
+  for (const m of v.msgs) {
+    if (m.role === "user") {
+      flush();
+      body.append(h("div", { class: "sub-task" }, m.display ?? m.content ?? ""));
+      continue;
+    }
+    if (m.role !== "assistant") continue;
+    if (m.reasoning) items.push({ kind: "think", key: msgKey(m), m, active: false });
+    if (m.content && m.tool_calls?.length) items.push({ kind: "update", key: msgKey(m), text: m.content, active: false });
+    else if (m.content || m.error) {
+      flush();
+      const el = h("div", { class: "md" });
+      el.innerHTML = md.parse(m.content || "") as string;
+      body.append(el);
+      if (m.error) body.append(h("div", { class: "err" }, m.error));
+    }
+    for (const t of m.tool_calls ?? []) if (t) items.push({ kind: "tool", key: msgKey(m) + t.id, t, result: results.get(t.id), active: live });
+  }
+  flush();
+  return body;
 }
 
 // ---------------- Plan mode ----------------
@@ -2508,12 +2735,41 @@ function setMode(m: Mode) {
   bus.emit("chat-mode");
 }
 
+let ghostEl: HTMLElement;
+const dismissed = new WeakSet<UIMsg>();
+let composing = false;
+let lastSuggestion: { reply: UIMsg; mode: Mode; text: string } | undefined;
+
+function renderSuggestion() {
+  if (!ghostEl) return "";
+  const reply = chat.messages.at(-1);
+  let suffix = "";
+  if (reply && !dismissed.has(reply) && state.settings["ai.chatSuggestions"] && !running() && !composing &&
+      !subView && editingQueued < 0 && !chips.length && !chat.queue?.length && !chat.followUps?.length) {
+    if (lastSuggestion?.reply !== reply || lastSuggestion.mode !== mode) {
+      lastSuggestion = { reply, mode, text: nextSuggestion(chat.messages, mode) };
+    }
+    suffix = suggestionSuffix(lastSuggestion.text, inputEl);
+  }
+  if (!suffix) {
+    ghostEl.hidden = true;
+    inputEl.removeAttribute("aria-describedby");
+    return "";
+  }
+  ghostEl.hidden = false;
+  inputEl.setAttribute("aria-describedby", ghostEl.id);
+  ghostEl.replaceChildren(h("span", { class: "ghost-prefix", "aria-hidden": "true" }, inputEl.value), suffix,
+    h("kbd", { "aria-label": "Press Tab to accept" }, "Tab"));
+  return suffix;
+}
+
 function renderModeSeg() {
   if (!modeWrapEl) return;
   for (const button of modeWrapEl.querySelectorAll("button")) {
     button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
   }
-  inputEl.placeholder = editingQueued >= 0 ? "Edit follow-up…" : running() ? "Queue a follow-up…" : mode === "ask" ? "Ask about your code…" : mode === "plan" ? "What should we plan?" : "Describe a change…";
+  inputEl.placeholder = editingQueued >= 0 ? "Edit follow-up…" : pendingApproval() ? "Send new instructions to skip this request…"
+    : subView ? "Message the parent chat…" : running() ? "Send a follow-up…" : mode === "ask" ? "Ask about your code…" : mode === "plan" ? "What should we plan?" : "Describe a change…";
 }
 /** Id of the most recent call to `name` in this chat (older plans/checklists render as superseded). */
 function latestCallId(name: string): string | undefined {
@@ -2589,13 +2845,13 @@ function planSummary(plan: string) {
 function modeSwitchCard(t: ToolCall, a: any) {
   const deadline = modeSwitchDeadline.get(t.id) ?? Date.now();
   const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-  ensureModeSwitchTicker();
+  if (modeSwitchDeadline.has(t.id)) ensureModeSwitchTicker();
   return h("div", { class: "tool-card approval-mode" },
     h("div", { class: "approval" },
       h("div", { class: "approval-cmd" }, `Switch to agent mode? ${String(a.reason ?? "")}`),
       h("div", { class: "approval-actions" },
         h("span", { class: "spacer" }),
-        h("span", { class: "muted" }, `Auto-switching in ${left}s`),
+        left > 0 && h("span", { class: "muted" }, `Auto-switching in ${left}s`),
         h("button", { class: "btn small", onclick: () => pendingApproval()?.resolve(false) }, "Stay in " + mode),
         h("button", { class: "btn small primary", onclick: () => pendingApproval()?.resolve(true) }, icon("play"), " Switch now"))));
 }
@@ -2926,6 +3182,7 @@ function chipEl(c: Ctx, onRemove: (() => void) | null, current = false) {
 }
 
 function renderChips() {
+  renderSuggestion();
   clear(chipsEl);
   const af = activeFile();
   if (af && includeCurrent && !chips.some((c) => k(c.path) === k(af.path))) {
@@ -2967,6 +3224,8 @@ function addAttachments(list: (Ctx | null)[], owner = chat) {
 }
 
 function autosize() {
+  if (sendBtn) updateSendButton();
+  renderSuggestion();
   inputEl.style.height = "auto";
   inputEl.style.height = Math.min(260, inputEl.scrollHeight) + "px";
 }
@@ -3078,12 +3337,23 @@ function chatsKey() {
 }
 
 const lastChatKey = () => `chat:last:${state.root ? k(state.root) : "_"}`;
+const historyFiles = chatHistory<Chat>(invoke, localStorage, msg => toast(msg, "error", 12000));
+let historyWorkspace = "";
+let historyGeneration = 0;
+let startedMigration = false;
+
+export async function flushChatHistory() {
+  for (const { c, root } of contexts.values()) if (root === state.root) saveChats(c);
+  await historyFiles.flush();
+}
 
 function saveChats(owner = chat, allowEmpty = false) {
+  if (historyWorkspace !== chatsKey() || !chats.includes(owner)) return;
   if (!owner.messages.length && !allowEmpty) return;
   if (owner.messages.length) emptyTabs.delete(owner.id);
   else emptyTabs.add(owner.id);
-  chats = [owner, ...chats.filter(c => c.id !== owner.id)].slice(0, 40);
+  chats = [owner, ...chats.filter(c => c.id !== owner.id)];
+  owner.updated = Date.now();
   if (state.root && owner === chat) store.set(lastChatKey(), owner.messages.length ? owner.id : "");
   const slim = (m: UIMsg): UIMsg => {
     let out = m.role === "tool" && (m.content?.length ?? 0) > 8000 ? { ...m, content: cap(m.content!, 8000) } : m;
@@ -3094,7 +3364,7 @@ function saveChats(owner = chat, allowEmpty = false) {
     }
     return out;
   };
-  store.set(chatsKey(), chats.filter(c => c.messages.length).map((c) => ({ ...c, messages: c.messages.map(slim) })));
+  historyFiles.save(historyWorkspace, { ...owner, messages: owner.messages.map(slim), followUps: owner.followUps?.map(slim) });
 }
 
 export function newChat() {
@@ -3104,7 +3374,6 @@ export function newChat() {
   // Runs belong to their chat: opening a new tab NEVER stops the current run —
   // it keeps streaming in the background (its tab shows the ● marker).
   drafts.set(chat, captureDraft());
-  if (chats.includes(chat)) saveChats();
   const prev = chat;
   chat = newChatObj();
   chats.push(chat);
@@ -3158,15 +3427,23 @@ function showHistory() {
   const reset = () => footer.replaceChildren(h("button", { onclick: () => {
     footer.replaceChildren(h("span", null, "Delete all chats in this workspace?"),
       h("button", { onclick: reset }, "Cancel"),
-      h("button", { class: "history-delete", onclick: () => {
+      h("button", { class: "history-delete", onclick: async () => {
         if (runs.size) return toast("Wait for running chats to finish first.");
+        const workspace = historyWorkspace;
+        if (!workspace || workspace !== chatsKey()) return;
+        try {
+          for (const c of chats) if (c.messages.length) historyFiles.save(workspace, { ...c, messages: [] });
+          await historyFiles.flush();
+          localStorage.removeItem("kodu:" + workspace);
+        } catch (err) { toast("Could not clear all chats. " + String(err), "error"); return; }
+        if (workspace !== historyWorkspace || workspace !== chatsKey()) return;
         for (const c of chats) void deleteCheckpoints(c.id);
         void clearLogs(k(state.root ?? "")).catch(() => toast("Could not clear saved tool logs.", "error"));
         chats = [];
         closedTabs.clear();
         store.set(closedKey(), []);
         emptyTabs.clear();
-        store.set(chatsKey(), []);
+        notices.reset();
         newChat();
       } }, "Delete all"));
   } }, icon("trash"), "Clear chat history"));
@@ -3197,6 +3474,7 @@ function repairMessages(msgs: UIMsg[]) {
 }
 
 export function cancelWorkspaceRuns() {
+  notices?.reset();
   for (const ctx of contexts.values()) ctx.approval?.resolve(false);
   for (const run of runs.values()) run.abort();
   disconnectWindow();
@@ -3204,10 +3482,29 @@ export function cancelWorkspaceRuns() {
   suspendDesigns();
 }
 
-export function onRootChanged() {
+export async function onRootChanged() {
   closeHistory();
   cancelWorkspaceRuns();
-  chats = store.get<Chat[]>(chatsKey(), []);
+  const workspace = chatsKey();
+  const generation = ++historyGeneration;
+  historyWorkspace = "";
+  rootEl.inert = true;
+  let loaded: Chat[];
+  try {
+    loaded = await historyFiles.load(workspace);
+  } catch (err) {
+    toast("Could not load saved chats. Existing files were kept. " + String(err), "error", 12000);
+    loaded = store.get<Chat[]>(workspace, []);
+  }
+  if (generation !== historyGeneration || workspace !== chatsKey()) return;
+  historyWorkspace = workspace;
+  rootEl.inert = false;
+  if (!startedMigration) {
+    startedMigration = true;
+    void historyFiles.migrateOthers().catch(err => toast("Could not import older chats. " + String(err), "error"));
+  }
+  subView = null;
+  chats = loaded;
   closedTabs = new Set(store.get<string[]>(closedKey(), []));
   tabOrder = store.get<string[]>(orderKey(), []);
   delete chatTabsEl.dataset.sig;
@@ -3224,15 +3521,15 @@ export function onRootChanged() {
   // PERSIST the result — saveChats() skips empty chats, so without an
   // explicit write the stale queue survived every reload and re-fired.
   const LEAK = "You stopped mid-task. Continue working from where you left off";
-  let purged = false;
   const clean = (c: Chat) => {
+    let purged = false;
+    if (c.followUps?.length) { repairMessages(c.messages); takeFollowUps(c); purged = true; }
     const msgs = c.messages.filter((m) => !m.nudge && !(m.role === "user" && m.content?.startsWith(LEAK)));
     if (msgs.length !== c.messages.length) { c.messages = msgs; purged = true; }
     if (c.queue?.some((q) => q.text.startsWith(LEAK))) { c.queue = c.queue.filter((q) => !q.text.startsWith(LEAK)); purged = true; }
+    if (purged) saveChats(c, true);
   };
-  for (const c of chats) clean(c);
-  clean(chat);
-  if (purged) store.set(chatsKey(), chats);
+  for (const c of [...chats].reverse()) clean(c);
   repairMessages(chat.messages);
   changes.clear();
   renderChanges();
@@ -3242,8 +3539,10 @@ export function onRootChanged() {
   void runQueued(chat);
 }
 
-// Saving during a run keeps a mid-run reload from losing the turn (step 1 of the plan).
-window.addEventListener("beforeunload", () => { if (chat.messages.length) saveChats(); });
+// Native saves are asynchronous. Keep partial replies durable before an abrupt reload.
+window.setInterval(() => {
+  for (const ctx of contexts.values()) if (ctx.root === state.root && !ctx.approval) saveChats(ctx.c);
+}, 15000);
 
 function canSeeImages(model: string) {
   return backend(model) === "codex" || isClaudeModel(model) || !!modelInfo(model)?.tags.includes("vision");
@@ -3251,6 +3550,24 @@ function canSeeImages(model: string) {
 
 export function initAgent(host: HTMLElement) {
   rootEl = host;
+  document.addEventListener("keydown", e => {
+    if (!subView || e.key !== "Escape" || e.isComposing || e.defaultPrevented ||
+        host.matches(".collapsed,.chat-minimized,.history-open") || document.querySelector(".overlay, dialog[open]") ||
+        (e.target !== document.body && !host.contains(e.target as Node))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    backToChat();
+  }, true);
+  notices = chatNotices(host, () => subView ? "" : chat.id, id => {
+    const owner = chats.find(c => c.id === id) ?? [...contexts.keys()].find(c => c.id === id);
+    if (!owner || owner.id !== id) return;
+    subView = null;
+    switchChat(owner);
+    bus.emit("open-chat-notice");
+    render();
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    messagesEl.querySelector(".tool-card.approval, .approval-mode")?.scrollIntoView({ block: "nearest" });
+  }, renderChatTabs);
   bus.on("toggle-chat", visible => { if (!visible) suspendDesigns(); });
   setPreviewAttachmentHandler(() => {
     const model = modelFor(mode);
@@ -3275,8 +3592,13 @@ export function initAgent(host: HTMLElement) {
   messagesEl.addEventListener("click", onMessagesClick);
   changesEl = h("div", { class: "changes hidden" });
   chipsEl = h("div", { class: "chips" });
-  inputEl = h("textarea", { class: "chat-input", placeholder: "Ask, or describe a change… (@ files/folders, @/ to browse, drop/paste files; sends while the agent works are queued)", rows: 2, spellcheck: true });
-  sendBtn = h("button", { class: "send-btn", onclick: () => (running() ? stop() : send()) });
+  inputEl = h("textarea", { class: "chat-input", placeholder: "Describe a change…", rows: 2, spellcheck: true });
+  inputEl.setAttribute("aria-label", "Chat message");
+  ghostEl = h("div", { class: "chat-ghost", id: "chat-suggestion", hidden: true });
+  inputEl.addEventListener("selectionchange", renderSuggestion);
+  inputEl.addEventListener("compositionstart", () => { composing = true; renderSuggestion(); });
+  inputEl.addEventListener("compositionend", () => { composing = false; renderSuggestion(); });
+  sendBtn = h("button", { class: "send-btn", onclick: () => running() && !inputEl.value.trim() ? stop() : void send() });
   modelSel = h("select", { class: "select", title: "Model", "aria-label": "Chat model" });
   modeWrapEl = h("div", { class: "chat-modes", role: "group", "aria-label": "Chat mode" },
     ...(["agent", "plan", "ask"] as Mode[]).map(m => h("button", {
@@ -3314,13 +3636,27 @@ export function initAgent(host: HTMLElement) {
   });
   inputEl.addEventListener("keydown", (e) => {
     notePlainPaste(e);
+    if ((e.key === "Tab" || e.key === "Escape") && !e.defaultPrevented && !e.isComposing &&
+        !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !ghostEl.hidden) {
+      const suffix = renderSuggestion();
+      if (suffix) {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissed.add(chat.messages.at(-1)!);
+        if (e.key === "Tab") {
+          inputEl.setRangeText(suffix, inputEl.value.length, inputEl.value.length, "end");
+          inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        } else renderSuggestion();
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
     else if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); const next = mode === "agent" ? "plan" : mode === "plan" ? "ask" : "agent"; setMode(next); }
     else if (e.key === "Escape" && editingQueued >= 0) { e.preventDefault(); doneEditingQueued(false, true); }
     else if (e.key === "Escape" && running()) { e.preventDefault(); stop(); }
   });
 
-  activity = activityUI(ctxMeterEl, costEl, () => chat, () => !!running());
+  activity = activityUI(ctxMeterEl, costEl, () => chat, () => !!running(), renderRunStatus);
   quota = chatQuota(host, currentChatModel, () => void openAgentSession("claude"));
   host.append(
     h("div", { class: "chat-header" },
@@ -3334,13 +3670,16 @@ export function initAgent(host: HTMLElement) {
       iconButton("add", "New Chat (Ctrl+Shift+L)", () => newChat()),
       chatActions(showHistory, sendChatToCLI, compactNow),
       iconButton("close", "Close (Ctrl+L)", () => bus.emit("toggle-chat", false))),
+    roster = h("section", { class: "agents hidden", "aria-label": "Subagents" }),
+    childHeader = h("div", { class: "sub-view-head hidden" }),
     messagesEl,
     changesEl,
     queueEl = h("div", { class: "queue hidden" }),
-    thinkingEl = h("div", { class: "thinking hidden", role: "status" }),
+    thinkingEl = h("div", { class: "thinking turn-progress hidden" }),
     compactEl = h("div", { class: "compact-hint hidden" }),
     activity.preview, activity.stats,
-    composerEl = h("div", { class: "composer" }, h("div", { class: "chat-options" }, modeWrapEl, activity.toggle), chipsEl, inputEl,
+    composerEl = h("div", { class: "composer" }, h("div", { class: "chat-options" }, modeWrapEl, activity.toggle), chipsEl,
+      h("div", { class: "chat-draft" }, inputEl, ghostEl),
       h("div", { class: "composer-bar" }, iconButton("attach", "Attach files from your computer", attachFile), modelSel, quota.group, h("span", { class: "spacer" }), sendBtn)),
   );
   installChatWindow(host);
@@ -3348,6 +3687,7 @@ export function initAgent(host: HTMLElement) {
   initSlashCommands(inputEl, composerEl, slashItems);
   renderModelOptions();
   bus.on("settings", renderModelOptions);
+  bus.on("settings", renderSuggestion);
   bus.on("active-editor", () => renderChips());
   bus.on("selection", () => renderChips());
   bus.on("chat-send", (text) => {

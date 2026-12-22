@@ -12,6 +12,24 @@
 .design-pane > pre { margin: 0; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono,monospace); }
 .design-modal { width: 94vw; height: 92vh; background: transparent; color: var(--fg); padding: 0; border: 0; }
 .design-modal::backdrop { background: #080a10aa; }
+.chat.quiet-chat.with-design:not(.chat-minimized) {
+  left: auto !important; top: 42px !important; right: 12px;
+  width: clamp(355px, 36vw, 510px) !important; height: calc(100vh - 74px) !important;
+}
+.with-design :is(.chat-resize, .chat-grip, [aria-label="Expand chat"], [aria-label="Restore floating chat"]) { display: none; }
+.design-side {
+  position: fixed; inset: 42px calc(clamp(355px, 36vw, 510px) + 22px) 32px 12px;
+  z-index: 36; display: flex; border-radius: 14px; box-shadow: var(--shadow);
+}
+.design-side > .design-card { margin: 0; display: flex; flex-direction: column; flex: 1; min-width: 0; border-radius: inherit; }
+.design-side .design-stage { flex: 1; }
+.design-side .design-pane { height: 100%; }
+.design-side .design-tools, .design-side .design-tabs { max-height: 22vh; overflow: auto; flex: none; }
+@media (max-width: 720px) {
+  .chat.quiet-chat.with-design:not(.chat-minimized) { top: 47vh !important; width: calc(100vw - 24px) !important; height: calc(53vh - 32px) !important; }
+  .design-side { inset: 38px 12px calc(53vh + 6px); }
+  .design-side .design-tools, .design-side .design-tabs { max-height: 9vh; }
+}
 .design-card.is-expanded { height: 100%; margin: 0; display: flex; flex-direction: column; }
 .is-expanded .design-stage { flex: 1; }
 .is-expanded .design-pane { height: 100%; }

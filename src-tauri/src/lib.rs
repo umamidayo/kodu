@@ -1,5 +1,7 @@
 mod ai;
 mod agent_cli;
+mod chat_notifications;
+mod chat_history;
 mod claude;
 mod fs;
 mod git;
@@ -106,6 +108,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            chat_notifications::chat_badge,
+            chat_history::history_load,
+            chat_history::history_save,
+            chat_notifications::chat_notify,
             fs::read_dir,
             fs::read_file,
             fs::read_checkpoint_file,

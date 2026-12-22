@@ -41,7 +41,7 @@ test("only explicit, valid requests for tools offered to this mode become calls"
 });
 
 // Exercise the actual dispatch code with a fake Tauri bridge. No installed CLI, network or key needed.
-function load(name, deps) {
+function load(name, deps, testWindow = globalThis) {
   const source = readFileSync(new URL("../src/" + name + ".ts", import.meta.url), "utf8");
   const code = ts.transpile(source.replaceAll("import.meta.env.DEV", "false"), {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
@@ -50,11 +50,11 @@ function load(name, deps) {
   new Function("exports", "require", "window", code)(exports, id => {
     assert.ok(id in deps, id);
     return deps[id];
-  }, globalThis);
+  }, testWindow);
   return exports;
 }
 
-function fixture(responses, settings = {}) {
+function fixture(responses, settings = {}, testWindow = globalThis) {
   const events = new Map();
   const calls = [];
   const requests = [];
@@ -77,9 +77,45 @@ function fixture(responses, settings = {}) {
       events.get("claude-exit")({ payload: { id: opts.id, code: 0, stderr: "" } });
     } },
   };
-  deps["./providerRequests"] = load("providerRequests", deps);
+  deps["./providerRequests"] = load("providerRequests", deps, testWindow);
   return { ...load("ai", deps), events, calls, requests };
 }
+
+test("milestones accompany validated calls only and have bounded size", () => {
+  const parse = update => protocol.parseReply(JSON.stringify({ update, calls: [call] }), tools);
+  assert.equal(parse(" Check tests ").content, "Check tests");
+  assert.equal(parse("x".repeat(600)).content.length, 400);
+  assert.equal(parse({}).content, "");
+  assert.throws(() => protocol.parseReply(JSON.stringify({ update: "ok", calls: [{ name:"bogus" }] }), tools));
+  assert.equal(protocol.cliIdleMs(undefined), 480_000);
+  assert.equal(protocol.cliIdleMs(61), 1_800_000);
+});
+
+test("only nonempty output from the current CLI resets the chat idle timeout", async () => {
+  const timers = new Map();
+  let index = 0;
+  const clock = {
+    setTimeout(fn, ms) { assert.equal(ms, 120_000); timers.set(++index, fn); return index; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  const { streamChat, events, requests, calls } = fixture(null, { "ai.cliIdleMinutes": 2 }, clock);
+  const stages = [];
+  const promise = streamChat({ model: defaultModel("codex"), messages: [], tools }, () => {}, undefined, s => stages.push(s));
+  await new Promise(setImmediate);
+  const emit = (id, line) => events.get("claude-line")({ payload: { id, line } });
+  const id = requests[0].id;
+  emit("other", "unrelated");
+  emit(id, "  ");
+  assert.equal(index, 1);
+  emit(id, '{"type":"turn.started","secret":"private"}');
+  assert.equal(index, 2);
+  assert.equal(timers.size, 1);
+  assert.equal(stages.at(-1), "Preparing a response");
+  timers.get(2)();
+  await assert.rejects(promise, /2 min without CLI output/);
+  assert.equal(calls.at(-1), "claude_cancel");
+  assert.equal(timers.size + events.size, 0);
+});
 
 test("Codex uploads only this turn's images outside the prompt, including after tools", async () => {
   const { streamChat, requests } = fixture({ codex: [

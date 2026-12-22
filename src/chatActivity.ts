@@ -20,7 +20,7 @@ function args(t: ToolCall) {
 }
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
-export function activityUI(meter: HTMLElement, cost: HTMLElement, session: () => Session, busy: () => boolean) {
+export function activityUI(meter: HTMLElement, cost: HTMLElement, session: () => Session, busy: () => boolean, tickProgress: () => void) {
   const stat = (name: string) => h("span", { class: "usage-stat" }, icon(name), h("span"));
   const tokens = stat("symbol-numeric"), time = stat("watch"), reuse = stat("history"), test = stat("beaker");
   const stats = h("div", { class: "usage-strip" }, meter, cost, tokens, time, reuse, test);
@@ -39,7 +39,7 @@ export function activityUI(meter: HTMLElement, cost: HTMLElement, session: () =>
     time.lastElementChild!.textContent = ms || start !== undefined ? Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") : "—";
     time.title = "Agent time in this session, including tool and approval waits";
   }
-  window.setInterval(() => { if (starts.has(session().id)) tick(); }, 1000);
+  window.setInterval(() => { if (!document.hidden && starts.has(session().id)) { tick(); tickProgress(); } }, 1000);
 
   function update() {
     const c = session();
@@ -84,7 +84,7 @@ export function activityUI(meter: HTMLElement, cost: HTMLElement, session: () =>
     const out = latest && result.get(latest.id);
     const a = latest && args(latest);
     const detail = String(a?.path ?? a?.file_path ?? a?.command ?? a?.query ?? "");
-    const label = latest ? latest.function.name.replaceAll("_", " ") + "  " + detail : busy() ? "Working…" : "Activity will appear here when the agent uses a tool.";
+    const label = latest ? latest.function.name.replaceAll("_", " ") + "  " + detail : busy() ? "Waiting for the first tool call" : "Activity will appear here when the agent uses a tool.";
     const snippet = String(a?.new_string ?? a?.content ?? out ?? "").slice(0, 2400);
     const sig = JSON.stringify([c.id, label, snippet, out !== undefined, busy()]);
     if (preview.dataset.sig === sig) return;

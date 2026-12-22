@@ -21,6 +21,28 @@ This guide covers Kodu 0.6.0. Choose **Help → Check for Updates…** to update
 | Plan | Investigates the code and proposes steps. Edit the plan, save it under `.kodu/plans/` or choose **Build** to start implementation. |
 | Agent | Reads and edits files, runs tools and requests command approval. Review the proposed changes before keeping them. |
 
+### Follow a running task
+
+After a reply, the composer can show a suggested follow-up in gray. Press **Tab** to turn it into an editable draft, then **Enter** to send it. **Esc** dismisses the suggestion. Turn off **Chat follow-up suggestions** in **Settings → AI**. Suggestions come from the reply or local rules and use no separate model request.
+
+Send a follow-up with **Enter** or the send button while the agent works. It appears in chat immediately. The agent reads it at the next step, after any request or tool already in progress. Sending while a command is awaiting approval skips that request. With an empty composer, the send button becomes **Stop**.
+
+Above the composer, check the current action, elapsed time and how long the provider has been silent. Expand the activity row to inspect individual commands, task updates and results. Approvals and timeout details stay visible when the row is collapsed.
+
+Open **Subagents** to see the status and step count of each Kodu subagent. Select one for its transcript. **Stop** on its row affects only that agent. It leaves completed edits in place. Once the chat is idle, **Continue** resumes with the saved transcript and original model. Select **Back to chat**, press **Esc** in chat or click the active chat tab to return.
+
+### Keep chat history across updates
+
+Reopen the same project and choose **… → Chat History** to find a conversation. On Windows, Kodu saves each chat as a plain JSON file under `%LOCALAPPDATA%\dev.kodu.editor\chats`, grouped by workspace. Keep backups private. They can include prompts, project excerpts and tool output. Image attachments, unsent drafts and full command logs are outside this history.
+
+On first launch, Kodu imports existing chats from local browser storage. It removes a project's old history only after the import succeeds. If a history save fails, Kodu warns you and pauses installation of in-app updates. Resolve the error and retry. An update ends running agents, so let them finish first.
+
+### Alerts and timeouts
+
+Under **Settings → AI**, choose Windows notifications and the taskbar badge independently. Both start enabled for decisions and completed turns, including errors. Alerts appear when you're away from the conversation. The badge shows **!** for decisions or a count of unread chats. Click a Windows notification to open its chat while Kodu is running. Windows notification settings also apply.
+
+Codex and Gemini chat requests time out after eight minutes without CLI output by default. Each new output resets the timer. Set **CLI inactivity timeout** to 1–30 minutes to adjust it. Shell commands have their own limits. Check whether a timed-out command is still running before trying again.
+
 ### Fix an editor error
 
 Hover over an underlined error or warning and select **Fix with AI**, or press **Ctrl+.** at the diagnostic and choose it from Quick Fix. This sends a request to Agent chat immediately. Kodu includes the path, line, column, diagnostic and a small excerpt of the open buffer, including unsaved edits. The provider receives the chat's usual context as well.
@@ -31,7 +53,7 @@ If a turn is running, the request joins the queue. It leaves any unsent draft an
 
 - Type `@` in the composer to search for files and folders, drag them in from Explorer, or select code before opening chat. Paste screenshots when using a model with vision support.
 - Kodu reads project instructions from `AGENTS.md`, `CLAUDE.md`, `.cursorrules` and `.kodu/rules.md`. Check these files when opening an unfamiliar project.
-- Each chat keeps its own history, task queue and checkpoints. Edit, remove or reorder queued prompts. Editing pauses the queue until you finish.
+- Each chat keeps its own history and checkpoints. Regular follow-ups go directly into the conversation. Editor fixes and older queued tasks still have queue controls.
 - Close a tab with **×** or a middle-click. Closing the last tab hides chat. Reopen conversations from **… → Chat History**. The same menu contains **Compact Chat** and **Send Chat to CLI**.
 - The model selector applies to the active mode. **Auto** follows the CLI default. **Opus (auto)** lets Claude Code choose the Opus release. **Last** shows the version Claude most recently reported for that selection. Hover over a reply heading to compare the reported ID with your selection.
 - For CLI providers and Ollama, select **Choose model version…** to pick a recent version or enter an exact model ID. The Codex list includes suggestions from the installed CLI. Your account determines which IDs work. If a version is unavailable, you can retry once with the same provider’s default.
@@ -42,7 +64,7 @@ If a turn is running, the request joins the queue. It leaves any unsent draft an
 
 ### Compare designs and share reports
 
-Try asking **Show three interactive mockups of a screenshot gallery in one chat card**. Click a variant or **Preview** to start it. HTML and React previews run in isolated frames with external resources blocked. Use **View code** to inspect the source and **Expand** to compare variants or earlier revisions side by side. **Annotate** lets you point to a spot in a preview and describe a change.
+Try asking **Show three interactive mockups of a screenshot gallery in one chat card**. Click a variant or **Preview** to open a pane beside chat. On narrow windows the preview appears above chat. HTML and React previews run in isolated frames with external resources blocked. Use **View code** to inspect the source, **Compare with** to compare variants or earlier revisions, and **Expand** for more space. **Annotate** lets you point to a spot in a preview and describe a change.
 
 **Use this design** attaches that revision to an editable draft. Review the draft and send it in Agent mode when you want the implementation. Previews stay in chat until you save a copy or ask for project edits. Designs over 60,000 characters need a shorter revision or a saved file for handoff.
 

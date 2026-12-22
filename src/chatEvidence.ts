@@ -74,7 +74,7 @@ export function evidenceFor(call: ToolCall, result?: EvidenceMessage, live = fal
   const output = result?.content ?? "";
   const stats = result?.logStats === undefined ? logStats(name, output) : result.logStats;
   const status: Status = !result ? (live ? "Pending" : "Unknown")
-    : /^(?:Error:\s*)?(?:(?:The )?user declined|Window action declined|Blocked by|Cancelled|Interrupted)/i.test(output) ? "Skipped"
+    : /^(?:Error:\s*)?(?:(?:The )?user declined|Window action declined|Blocked by|Cancelled|Interrupted|Skipped because)/i.test(output) ? "Skipped"
     : /^Error[: ]/i.test(output) ? "Failed"
     : /^The command hit the .*? timeout/i.test(output) ? "Timed out"
     : "Observed";

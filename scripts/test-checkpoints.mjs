@@ -17,14 +17,14 @@ test("two chats keep independent approvals and a workspace switch cancels every 
   const a = { c: { id: "a" }, root: "demo" };
   const b = { c: { id: "b" }, root: "demo" };
   const deps = {
-    chat: a.c, contexts: new Map([[a.c, a], [b.c, b]]),
+    chat: a.c, contexts: new Map([[a.c, a], [b.c, b]]), notices: { reset() {} }, decision: (_, p) => p,
     runs: new Map([["a", new AbortController()], ["b", new AbortController()]]),
     state: { root: "demo", settings: {} }, render() {}, commandAllowed: () => false,
     sessionAllowAll: false, window: {}, suspendDesigns() {}, disconnectWindow() {},
   };
   const source = section("function pendingApproval(", "/** Per-run context") +
-    section("async function approveCommand(", "/** Adds a command") +
-    section("export function cancelWorkspaceRuns(", "export function onRootChanged").replace("export ", "");
+    section("function requestApproval(", "/** Adds a command") +
+    section("export function cancelWorkspaceRuns(", "export async function onRootChanged").replace("export ", "");
   const { approveCommand, pendingApproval, select, cancelWorkspaceRuns } = new Function(...Object.keys(deps), transpile(source) +
     "\nreturn { approveCommand, pendingApproval, select: c => chat = c, cancelWorkspaceRuns };")(...Object.values(deps));
   const first = approveCommand(a, "first", "one");
