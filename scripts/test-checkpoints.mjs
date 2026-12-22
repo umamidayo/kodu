@@ -13,6 +13,49 @@ const section = (start, end) => {
   return agent.slice(i, j);
 };
 
+test("revising a prompt preserves attachments and keeps the original thread and checkpoints intact", () => {
+  const source = section("function forkTranscript(", "function forkButton(") +
+    section("function reviseMessage(", "function editUserMessage(");
+  const { forkTranscript, reviseMessage } = new Function(transpile(source) +
+    "\nreturn { forkTranscript, reviseMessage };")();
+  const original = [
+    { role: "user", id: "one", content: "First" },
+    { role: "assistant", tool_calls: [{ id: "call" }] },
+    { role: "tool", tool_call_id: "call", content: "Done" },
+    { role: "user", id: "two", display: "Old", content: "Old\n\n<selection>Original</selection>",
+      images: ["image"], imageProvider: "codex", imagesSent: true },
+    { role: "assistant", content: "Old reply" },
+  ];
+  const before = structuredClone(original);
+  const prefix = forkTranscript(original, original[2]);
+  const revised = reviseMessage(original[3], "New");
+  assert.equal(prefix.length, 3);
+  assert.equal(prefix[2].tool_call_id, "call");
+  assert.notEqual(prefix[0].id, "one");
+  assert.notEqual(revised.id, "two");
+  assert.equal(revised.display, "New");
+  assert.equal(revised.content, "New\n\n<selection>Original</selection>");
+  assert.deepEqual(revised.images, ["image"]);
+  assert.equal(revised.imageProvider, "codex");
+  assert.equal(revised.imagesSent, false);
+  assert.deepEqual(original, before);
+});
+
+test("reviewing repeated edits uses each turn's own checkpoint", () => {
+  const editTurns = new WeakMap();
+  const cps = { first: [{ path: "demo", original: "a" }], second: [{ path: "demo", original: "b" }] };
+  const target = new Function("editTurns", "cps", "toolArgs", "state", "resolveInRoot", "k",
+    transpile(section("function editTarget(", "function toolCard(")) + "\nreturn editTarget;")(
+    editTurns, cps, t => t, { root: "project" }, (_, p) => p, p => p);
+  const tool = { path: "demo" };
+  editTurns.set(tool, "second");
+  assert.equal(target(tool).original, "b");
+  editTurns.set(tool, "first");
+  assert.equal(target(tool).original, "a");
+  editTurns.set(tool, "restored");
+  assert.equal(target(tool), null);
+});
+
 test("two chats keep independent approvals and a workspace switch cancels every run", async () => {
   const a = { c: { id: "a" }, root: "demo" };
   const b = { c: { id: "b" }, root: "demo" };
@@ -163,8 +206,8 @@ test("partial failure preserves transcript and snapshots, retry skips completed 
   const notices = [], writes = [];
   let locked = true;
   const deps = { ...cp, chat, runs: new Map(), restoring: false, cpsGen: 0,
-    changes: new Map(), k: path => path, closeDiff() {}, isDirty: () => false,
-    renderChanges() {}, render() {}, saveChats() {}, toast: (msg, kind) => notices.push({ msg, kind }),
+    k: path => path, closeDiff() {}, isDirty: () => false,
+    render() {}, saveChats() {}, toast: (msg, kind) => notices.push({ msg, kind }),
     ensureCheckpoints: async () => data, reviewRestore: async () => true,
     setFileContent: async (path, text) => {
       writes.push(path);

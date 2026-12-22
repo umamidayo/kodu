@@ -54,6 +54,21 @@ function load(name, deps, testWindow = globalThis) {
   return exports;
 }
 
+test("project image previews reject remote, external and traversal references before reading", async () => {
+  const reads = [];
+  const api = load("api", { "@tauri-apps/api/core": { invoke: async (cmd, args) => { reads.push([cmd, args]); return "abc"; } } });
+  const { projectImage } = load("chatImages", { "./api": api, "./ui": {}, "./chatInput": { normalizeImage: s => s } });
+  const root = "C:\\project";
+  for (const path of ["https://remote/image.png", "//host/a.png", "C:/other/a.png", "x.svg",
+    "../a.jpg", "C:/project/../a.jpg", "%2e%2e%2Fa.gif", "x.png:private.png", "bad%zz.png"]) {
+    await assert.rejects(projectImage(root, path));
+  }
+  assert.deepEqual(reads, []);
+  const local = await projectImage(root, "assets/some%20image.png");
+  assert.equal(local.dataUrl, "data:image/png;base64,abc");
+  assert.deepEqual(reads, [["read_file_base64", { root, path: "C:\\project\\assets\\some image.png" }]]);
+});
+
 function fixture(responses, settings = {}, testWindow = globalThis) {
   const events = new Map();
   const calls = [];
@@ -344,13 +359,14 @@ test("a Claude reply retains the selected alias and the model returned by the as
   const events = new Map();
   const limits = [];
   let reported = "claude-opus-exact";
+  const extraEvents = [];
   const modelUsage = { "claude-opus-other": {} };
   const claude = load("claudeCode", {
     "./providerQuota": { recordClaudeLimits: (_, e) => limits.push(e.rate_limit_info.status) },
     "./indexer": {},
     "./state": { state: { settings: {} } }, "./ui": {}, "./providerRequests": { checkLogin: async () => {} },
     "./api": { fs: { configDir: async () => "mock", createDir: async () => {}, writeFile: async () => {} },
-      join: (...parts) => parts.join("/") },
+      join: (...parts) => parts.join("/"), relative: (_, path) => path },
     "@tauri-apps/api/event": { listen: async (key, fn) => { events.set(key, fn); return () => events.delete(key); } },
     "@tauri-apps/api/core": { invoke: async (cmd, opts) => {
       if (cmd === "claude_exe") return "mock";
@@ -362,6 +378,7 @@ test("a Claude reply retains the selected alias and the model returned by the as
         { type: "system", subtype: "init", session_id: "s", model: "opus" },
         { type: "rate_limit_event", rate_limit_info: { status: "allowed" } },
         { type: "rate_limit_event", parent_tool_use_id: "nested", rate_limit_info: { status: "rejected" } },
+        ...extraEvents,
         { type: "assistant", message: { id: "msg", model: reported, content: [{ type: "text", text: "ok" }] } },
         { type: "result", subtype: "success", modelUsage }
       ]) events.get("claude-line")({ payload: { id, line: JSON.stringify(e) } });
@@ -381,4 +398,18 @@ test("a Claude reply retains the selected alias and the model returned by the as
   modelUsage["claude-haiku-helper"] = {};
   await claude.runClaudeTurn(request);
   assert.equal(msgs[2].reportedModel, undefined);
+
+  // Image tool results stay visible without embedding the binary in the transcript.
+  extraEvents.push(
+    { type: "assistant", message: { id: "read", content: [
+      { type: "tool_use", name: "Read", id: "img", input: { file_path: "sample.png" } }] } },
+    { type: "user", message: { content: [
+      { type: "tool_result", tool_use_id: "img", content: [
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "sampleBytes" } }] }] } },
+  );
+  const previews = [];
+  await claude.runClaudeTurn({ ...request, onImages: (_, images) => previews.push(...images) });
+  assert.deepEqual(previews, [{ path: "sample.png", dataUrl: "data:image/png;base64,sampleBytes" }]);
+  assert.deepEqual(msgs.find(m => m.tool_call_id === "img").imageReads, ["sample.png"]);
+  assert.equal(JSON.stringify(msgs).includes("sampleBytes"), false);
 });

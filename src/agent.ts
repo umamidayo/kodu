@@ -1,6 +1,7 @@
 // AI chat + agent: streaming chat, workspace tools, command approval, reviewable edits, chat history.
 import { Marked } from "marked";
 import { chatNotices } from "./chatNotices";
+import { projectImage, projectImagePath, receivedImages, rememberImages, renderProjectImages, thumbnail, type ChatImage } from "./chatImages";
 import { actionLabel, advance, commandTimeout, describeProgress, shellSeconds, startProgress, type Progress } from "./turnProgress";
 import { cliIdleMs } from "./providerProtocol";
 import { appCheck, chooseDevelopmentWindow, dictate, disconnectWindow } from "./development";
@@ -87,6 +88,8 @@ type UIMsg = ChatMessage & EvidenceFields & {
   display?: string; // what the user typed (content also carries attached context)
   ctx?: Ctx[];
   images?: string[]; // data URLs sent alongside the text (vision models)
+  imageReads?: string[]; // only confirmed tool images, never the bytes
+  imagesSent?: boolean;
   imageProvider?: ReturnType<typeof backend>;
   reasoning?: string;
   thinkMs?: number; // how long the model spent reasoning before answering or calling tools
@@ -203,7 +206,7 @@ async function decision<T>(ctx: RunCtx, response: Promise<T>) {
     ctx.progress.lastEvent = Date.now();
   }
 }
-const changes = new Map<string, Change>();
+const editTurns = new WeakMap<ToolCall, string>();
 const expanded = new Set<string>();
 
 /** Chat ids created this session that are still empty (kept as tabs until used or closed). */
@@ -230,7 +233,7 @@ function queuePaused(c: Chat) {
 }
 
 let composerEl: HTMLElement;
-let rootEl: HTMLElement, titleEl: HTMLElement, messagesEl: HTMLElement, changesEl: HTMLElement, chipsEl: HTMLElement, compactEl: HTMLElement;
+let rootEl: HTMLElement, titleEl: HTMLElement, messagesEl: HTMLElement, chipsEl: HTMLElement, compactEl: HTMLElement;
 let queueEl: HTMLElement;
 let chatTabsEl: HTMLElement;
 /** Stable "Working…" pill — updated in place, never rebuilt (would eat clicks). */
@@ -258,6 +261,8 @@ const TOOLS = [
   tool("app_check", "Check a running Windows development build explicitly selected by the user via /desktop. Each action needs approval. Inspect for numbered accessibility controls, invoke an enabled control by number, or request local screenshot review. Do not assume a screenshot was shared or that an invocation succeeded visually.",
     { action: { type: "string", enum: ["inspect", "invoke", "screenshot"] }, target: { type: "integer", minimum: 1 } }, ["action"]),
   tool("list_dir", "List the files and folders in a directory (non-recursive). Use \".\" for the workspace root.", { path: str("Directory path relative to the workspace root") }, ["path"]),
+  tool("view_image", "Ask to inspect a PNG, JPEG, GIF or WebP in this project. Only describe visual details after receiving the image. To show a project image inline use ![caption](relative/path.png).",
+    { path: str("Workspace image path") }, ["path"]),
   tool("read_file", "Read numbered lines from a text file. Use optional 1-based inclusive start_line/end_line. For the next page pass only path and the returned continuation. A split line resumes with a line:column prefix.",
     { path: str("File path relative to the workspace root"), start_line: { type: "integer" }, end_line: { type: "integer" },
       continuation: str("Exact continuation returned by the last read of this file") }, ["path"]),
@@ -314,8 +319,8 @@ const MODE_TOOLS = new Set(["switch_mode"]);
 
 /** Tools the model may use in each mode. */
 function toolNames(m: Mode): Set<string> {
-  if (m === "ask") return new Set([...READ_ONLY, ...MODE_TOOLS]);
-  if (m === "plan") return new Set([...READ_ONLY, ...MODE_TOOLS, "propose_plan"]);
+  if (m === "ask") return new Set([...READ_ONLY, ...MODE_TOOLS, "view_image"]);
+  if (m === "plan") return new Set([...READ_ONLY, ...MODE_TOOLS, "propose_plan", "view_image"]);
   return new Set([...TOOLS.map((t) => t.function.name).filter((n) => n !== "propose_plan"), ...mcpTools.keys()]);
 }
 function cap(s: string, max = TOOL_RESULT_LIMIT) {
@@ -362,9 +367,7 @@ async function track(ctx: RunCtx, path: string, original: string | null, written
   if (ctx.root !== state.root || runs.get(ctx.c.id)?.signal.aborted) throw new Error("Chat stopped or workspace changed before the edit");
   if (isDirty(path) && (written === undefined || await getFileContent(path) !== original))
     throw new Error("Unsaved edits changed the file. Save the file and retry.");
-  if (!changes.has(k(path))) changes.set(k(path), { path, original });
   cpsGen++;
-  renderChanges();
 }
 
 function withEol(text: string, sample: string) {
@@ -470,7 +473,7 @@ async function runToolHook(event: "PreToolUse" | "PostToolUse", call: ToolCall, 
 }
 
 /** Runs one tool call. `interactive` is false for sub-agents, which must never wait on an approval prompt. */
-async function execTool(call: ToolCall, interactive: boolean, ctx: RunCtx): Promise<string> {
+async function execTool(call: ToolCall, interactive: boolean, ctx: RunCtx, nextImages: ChatImage[]): Promise<string> {
   if (ctx.root !== state.root || runs.get(ctx.c.id)?.signal.aborted !== false) throw Error("This chat run has ended.");
   let a: any;
   try {
@@ -483,6 +486,17 @@ async function execTool(call: ToolCall, interactive: boolean, ctx: RunCtx): Prom
   if (!toolNames(mode).has(name)) return `Error: ${name} is not available in ${mode} mode.`;
 
   switch (name) {
+    case "view_image": {
+      if (!interactive || !canRequestImage(ctx.model)) return "Error: Image inspection is unavailable for this model.";
+      if (typeof a.path !== "string" || !projectImagePath(root, a.path)) return "Error: Choose a PNG, JPEG, GIF or WebP inside the project.";
+      if (nextImages.length >= 4) return "Error: Request up to four images per step.";
+      const permission = await requestApproval(ctx, call.id);
+      ctx.approval = null;
+      if (!permission.ok) return "The user declined to share the image.";
+      const image = await projectImage(root, a.path);
+      nextImages.push(image);
+      return "Image attached for the next step: " + image.path;
+    }
     case "app_check":
     case "preview_check": {
       if (!interactive || ctx.c !== chat)
@@ -1225,7 +1239,16 @@ function renderQueue() {
   }
 }
 
-async function runAgent(modelOverride?: string, resume?: Child) {
+// A revision must wait for cancelled tools and checkpoint writes to settle.
+const runCompletions = new WeakMap<Chat, Promise<void>>();
+function runAgent(modelOverride?: string, resume?: Child) {
+  const owner = chat;
+  const done = runTurn(modelOverride, resume);
+  runCompletions.set(owner, done);
+  return done;
+}
+
+async function runTurn(modelOverride?: string, resume?: Child) {
   if (restoring) return toast("Wait for the restore to finish before sending.", "error");
   const root = state.root!;
   const c = chat;
@@ -1283,6 +1306,7 @@ async function runAgent(modelOverride?: string, resume?: Child) {
       sysForMeter.set(c, sys);
       const toolsFor = (m: Mode) => {
         const allowed = toolNames(m);
+        if (!canRequestImage(model)) allowed.delete("view_image");
         return [...TOOLS.filter((t) => allowed.has(t.function.name)), ...(m === "agent" ? mcpDefs() : [])];
       };
       do {
@@ -1345,6 +1369,7 @@ async function runClaudeChat(ctx: RunCtx, model: string, signal: AbortSignal, co
       root: state.root!, mode, model, msgs: c.messages,
       text: DESIGN_HINT + context + "\n\n" + (turns.length ? turns.map(m => m.content).join("\n\n") : "Continue."),
       images: turns.flatMap(m => m.imageProvider === "claude" ? m.images ?? [] : []),
+      onImages: rememberImages,
       session: resume, history: resume ? undefined : historyText(prior.filter((m) => !m.nudge)),
       signal, render: scheduleRender, redirected: () => !!c.followUps?.length,
       activity: (stage, tool) => {
@@ -1357,6 +1382,9 @@ async function runClaudeChat(ctx: RunCtx, model: string, signal: AbortSignal, co
       approveTool: id => approveTool(ctx, id), track: (path, original) => track(ctx, path, original),
       onSession: (id) => { c.claudeSession = id; },
     });
+    if (!signal.aborted && c.messages.slice(start).some(m => m.role === "assistant" && !m.error)) {
+      for (const m of turns) if (m.imageProvider === "claude" && m.images?.length) m.imagesSent = true;
+    }
     recordModelStats(model, {});
   } catch (err) {
     c.messages.push({ role: "assistant", replyModel: model, content: "", error: String((err as Error).message ?? err) });
@@ -1493,6 +1521,7 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
   let unproductive = 0; // consecutive steps with no new work (repeat calls / errors)
   let lastCompleted = -1; // todo completed count, to detect task progress
   const seenCalls = new Set<string>(); // signatures of executed tool-call batches
+  const nextImages: ChatImage[] = [];
   while (step < budget && !signal.aborted) {
     if (mainRun) takeFollowUps(c);
     step++;
@@ -1510,6 +1539,13 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
       if (mainRun) phase(ctx, "prepare", "Preparing conversation context");
       const compacted = await compactMessages(msgs, sys, model, summary, mainRun ? () => saveChats(c) : undefined);
       const apiMsgs = apiMessages(compacted, sys, model);
+      // Providers expect image parts on a user message, after all tool results.
+      // Keep them out of the transcript, logs, hooks and future requests.
+      const inspection = nextImages.splice(0);
+      if (inspection.length) apiMsgs.push({ role: "user", content: [
+        { type: "text", text: "Approved view_image results in order: " + JSON.stringify(inspection.map(i => i.path)) },
+        ...inspection.map(i => ({ type: "image_url" as const, image_url: { url: i.dataUrl } })),
+      ] });
       if (signal.aborted) break;
       const limit = usesCli ? cliIdleMs(state.settings["ai.cliIdleMinutes"]) : undefined;
       if (mainRun) phase(ctx, "request", "Waiting for " + providerLabel, limit);
@@ -1546,6 +1582,18 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
         if (stage) phase(ctx, "request", providerLabel + " · " + stage, limit);
         else ctx.progress.lastEvent = Date.now();
       });
+      if (!signal.aborted && inspection.length) {
+        assistant.imageReads = inspection.map(i => i.path);
+        rememberImages(assistant, inspection);
+      }
+      if (!signal.aborted && !inspection.length && canRequestImage(model)) {
+        const lastUser = msgs.findLastIndex(m => m.role === "user" && !m.nudge);
+        for (let i = lastUser; i >= 0 && msgs[i].role === "user"; i--) {
+          const sent = msgs[i];
+          if (sent.images?.length && apiMsgs.some(a => Array.isArray(a.content) && a.content.some(p =>
+            p.type === "image_url" && p.image_url.url === sent.images![0]))) sent.imagesSent = true;
+        }
+      }
     } catch (err) {
       if (signal.aborted) break;
       const message = String((err as Error).message ?? err);
@@ -1599,7 +1647,7 @@ async function runLoop({ c, ctx, msgs, model, maxSteps, onChange, keepGoing, sum
           if (signal.aborted || mainRun && c.followUps?.length) throw Error("Stopped before starting this tool.");
           if (pre.blocked) result = `Blocked by a PreToolUse hook.${pre.messages.length ? "\n" + pre.messages.join("\n") : ""}`;
           else {
-            result = await execTool(call, msgs === c.messages, ctx);
+            result = await execTool(call, msgs === c.messages, ctx, nextImages);
             if (signal.aborted || state.root !== ctx.root) throw Error("Chat stopped or workspace changed.");
             if (mainRun && hooksCache.PostToolUse?.length) phase(ctx, "tool", "Running post-tool hooks");
             const post = await runToolHook("PostToolUse", call, shellTool.test(call.function.name) ? cap(result, 30_000) : result);
@@ -1751,102 +1799,11 @@ async function reviewChange(c: Change) {
   await openDiff({
     id: `agent:${k(c.path)}`,
     title: `${basename(c.path)} (AI changes)`,
-    tooltip: `${rel} — before ↔ after AI edits`,
+    tooltip: `${rel} — before this turn ↔ current file`,
     original: c.original ?? "",
     ...(exists ? { modifiedPath: c.path } : { modifiedText: "" }),
     languagePath: c.path,
-    actions: [
-      { label: "Reject", icon: "discard", run: () => rejectChange(c) },
-      { label: "Accept", icon: "check", primary: true, run: () => acceptChange(c) },
-    ],
   });
-}
-
-function acceptChange(c: Change) {
-  changes.delete(k(c.path));
-  closeDiff(`agent:${k(c.path)}`);
-  renderChanges();
-}
-
-async function rejectChange(c: Change) {
-  try {
-    if (c.original === null) {
-      if (await fs.exists(c.path)) await fs.remove(c.path);
-      handlePathMoved(c.path, null);
-    } else await setFileContent(c.path, c.original);
-  } catch (err) {
-    toast(`Could not revert ${basename(c.path)}: ${err}`, "error");
-    return;
-  }
-  changes.delete(k(c.path));
-  closeDiff(`agent:${k(c.path)}`);
-  renderChanges();
-}
-export async function rejectAll() {
-  if (!changes.size || !(await confirmBox(`Revert all AI changes to ${changes.size} file(s)?`, "Revert All", true))) return;
-  for (const c of [...changes.values()]) await rejectChange(c);
-}
-
-export function acceptAll() {
-  for (const c of [...changes.values()]) acceptChange(c);
-}
-
-function renderChanges() {
-  if (!changesEl) return;
-  saveChanges();
-  // Skip the DOM write when nothing changed: this runs on every streaming frame
-  // (via track() during edits) and rebuilding it eats clicks on Accept/Reject.
-  let sig = `${changes.size}:${store.get("changes:collapsed", false)}`;
-  for (const c of changes.values()) sig += `|${k(c.path)}:${c.original === null ? 1 : 0}:${c.original?.length ?? 0}`;
-  if (changesEl.dataset.sig === sig) return;
-  changesEl.dataset.sig = sig;
-  clear(changesEl);
-  changesEl.classList.toggle("hidden", !changes.size);
-  if (!changes.size) return;
-  const collapsed = store.get("changes:collapsed", false);
-  changesEl.classList.toggle("collapsed", collapsed);
-  const list = h("div", { class: "changes-list" });
-  for (const c of changes.values()) {
-    const rel = state.root ? relative(state.root, c.path) : c.path;
-    list.append(h("div", { class: "change-row", title: rel, onclick: () => reviewChange(c) },
-      icon(c.original === null ? "diff-added" : "diff-modified"), h("span", { class: "change-name" }, basename(c.path)), h("span", { class: "muted" }, rel),
-      h("span", { class: "spacer" }),
-      iconButton("discard", "Reject", () => rejectChange(c)), iconButton("check", "Accept", () => acceptChange(c))));
-  }
-  const head = h("div", { class: "changes-head", onclick: () => { store.set("changes:collapsed", !collapsed); renderChanges(); } },
-    icon("chevron-down", "twisty"), icon("edit"), h("span", null, `${changes.size} file${changes.size > 1 ? "s" : ""} changed by AI`),
-    h("span", { class: "changes-count" }, collapsed ? "click to expand" : ""),
-    h("span", { class: "spacer" }));
-  const actions = h("span", { class: "changes-actions" },
-    h("button", { class: "btn small", onclick: (e: MouseEvent) => { e.stopPropagation(); void rejectAll(); } }, "Reject all"),
-    h("button", { class: "btn small primary", onclick: (e: MouseEvent) => { e.stopPropagation(); acceptAll(); } }, "Accept all"));
-  head.append(actions);
-  changesEl.append(head, list);
-}
-
-// The unreviewed changes survive a reload. Originals are capped so localStorage doesn't overflow.
-const CHANGES_KEY = () => `changes:${state.root ? k(state.root) : "_"}`;
-const MAX_SAVED_ORIGINAL = 200_000;
-
-function saveChanges() {
-  if (!state.root || !changesEl) return;
-  let total = 0;
-  const list: Change[] = [];
-  for (const c of changes.values()) {
-    if (c.original && c.original.length > MAX_SAVED_ORIGINAL) continue;
-    total += (c.original?.length ?? 0) + c.path.length;
-    if (total > 2_000_000) { list.length = 0; break; }
-    list.push(c);
-  }
-  store.set(CHANGES_KEY(), list);
-}
-
-async function restoreChanges() {
-  if (!state.root) return;
-  for (const c of store.get<Change[]>(CHANGES_KEY(), [])) {
-    if (c.original === null || (await fs.exists(c.path).catch(() => false))) changes.set(k(c.path), c);
-  }
-  renderChanges();
 }
 
 // ---------------- Rendering ----------------
@@ -1854,6 +1811,9 @@ async function restoreChanges() {
 const md = new Marked({
   gfm: true,
   renderer: {
+    image({ href, text }) {
+      return '<span data-project-image="' + escapeHtml(href) + '">' + escapeHtml(text || basename(href)) + '</span>';
+    },
     html({ text }) {
       return escapeHtml(text);
     },
@@ -1895,8 +1855,13 @@ function render() {
   // A turn is the user message, or the run of assistant steps (thinking, tool calls, text) between two user messages.
   // A provider may reuse tool IDs in a later turn. Keep evidence with its own calls.
   const turns: { turn: UIMsg[]; results: Map<string, UIMsg> }[] = [];
+  let turnId: string | undefined;
   for (const m of chat.followUps?.length ? [...chat.messages, ...chat.followUps] : chat.messages) {
     if (m.nudge) continue;
+    if (m.role === "user") turnId = m.id;
+    if (turnId && m.tool_calls) {
+      for (const t of m.tool_calls) if (EDIT_TOOLS.has(t.function.name)) editTurns.set(t, turnId);
+    }
     const cur = turns[turns.length - 1];
     if (m.role === "tool") {
       if (m.tool_call_id) cur?.results.set(m.tool_call_id, m);
@@ -1907,8 +1872,8 @@ function render() {
     else turns.push({ turn: [m], results: new Map() });
   }
   for (const { turn, results } of turns) {
-    const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.reportedModel, m.cost, m === last, !!running(),
-      JSON.stringify(m.tool_calls?.map((t) => [t.function.arguments.length, results.get(t.id)?.content?.length, expanded.has(t.id), pendingApproval()?.id === t.id, changes.has(toolPathKey(t)), latestCallId(t.function.name) === t.id, m.subs?.[t.id]?.length])), subsSig(m), m.id ? `${cps[m.id]?.length ?? 0}:${cpsGen}` : 0].join("|")).join("||")
+    const sig = turn.map((m) => [m.content?.length, m.reasoning?.length, m.thinkMs, m.error, m.reportedModel, m.cost, m.imagesSent, m.imageReads?.length, m === last, !!running(),
+      JSON.stringify(m.tool_calls?.map((t) => [t.function.arguments.length, results.get(t.id)?.content?.length, expanded.has(t.id), pendingApproval()?.id === t.id, EDIT_TOOLS.has(t.function.name) ? cpsGen : 0, latestCallId(t.function.name) === t.id, m.subs?.[t.id]?.length])), subsSig(m), m.id ? `${cps[m.id]?.length ?? 0}:${cpsGen}` : 0].join("|")).join("||")
       + "#" + expanded.size + (modeSwitchDeadline.size && turn.includes(last) ? ":" + Math.floor(Date.now() / 1000) : "");
     const cached = msgCache.get(turn[0]);
     if (cached && cached.sig === sig) { els.push(cached.el); continue; }
@@ -1920,7 +1885,7 @@ function render() {
   renderRunStatus();
   // Only rewrite the DOM when something actually changed: re-applying identical
   // children detaches/re-attaches nodes and cancels clicks that are in flight
-  // (mousedown on Stop/Accept, then the node moved before mouseup).
+  // (mousedown on Stop, then the node moved before mouseup).
   if (subView && (pendingApproval() || !childrenOf(chat).some(r => r.msgs === subView?.msgs))) subView = null;
   notices.sync();
   renderRoster();
@@ -2080,9 +2045,6 @@ function switchChat(c: Chat) {
   restoreDraft();
   if (state.root) store.set(lastChatKey(), c.id);
   repairMessages(c.messages);
-  changes.clear();
-  renderChanges();
-  void restoreChanges();
   render();
   inputEl.focus();
   void runQueued(chat); // resume this chat's queue if it has one
@@ -2119,14 +2081,6 @@ function subsSig(m: UIMsg): string {
   return Object.entries(subs).map(([id, msgs]) => id + ":" + childStatus(msgs)).join(",");
 }
 
-function toolPathKey(t: ToolCall) {  try {
-    const a = JSON.parse(t.function.arguments);
-    return a.path && state.root ? k(resolveInRoot(state.root, a.path) ?? "") : "";
-  } catch {
-    return "";
-  }
-}
-
 function emptyState() {
   const tips = mode === "agent"
     ? ["Explain how this project is structured", "Find and fix the bug in the current file", "Add error handling to the selected code", "Write tests for the current file"]
@@ -2136,7 +2090,7 @@ function emptyState() {
   return h("div", { class: "chat-empty" },
     h("div", { class: "chat-empty-logo" }, icon("sparkle")),
     h("div", { class: "chat-empty-title" }, mode === "agent" ? "Agent" : mode === "plan" ? "Plan" : "Ask"),
-    h("div", { class: "muted" }, mode === "agent" ? "Reads, edits and runs code in your workspace. You review every change."
+    h("div", { class: "muted" }, mode === "agent" ? "Applies file edits directly. Use Restore to undo a turn."
       : mode === "plan" ? "Researches your code and drafts a step-by-step plan. Refine it by chatting, then click Build."
       : "Answers questions about your code without changing anything."),
     h("div", { class: "chat-tips" }, ...tips.map((t) => h("button", { class: "chat-tip", onclick: () => { inputEl.value = t; inputEl.focus(); autosize(); } }, t))),
@@ -2176,16 +2130,21 @@ function forkButton(message: UIMsg) {
 
 function userEl(m: UIMsg) {
   const cpFiles = m.id ? cps[m.id] ?? [] : [];
+  const photos = m.ctx?.flatMap(c => c.kind === "image" && c.dataUrl ? [thumbnail({ path: c.path, dataUrl: c.dataUrl })] : []);
+  const edit = iconButton("edit", "Edit message", () => editUserMessage(m), "edit-message");
+  edit.setAttribute("aria-label", "Edit message");
   return h("div", { class: "msg user" },
     h("div", { class: "msg-avatar" }, icon("account")),
     h("div", { class: "msg-main" },
       h("div", { class: "msg-who" }, "You"),
-      m.ctx?.length ? h("div", { class: "msg-ctx" }, ...m.ctx.map((c) => chipEl(c, null))) : null,
+      photos?.length ? h("div", { class: "chat-photos" }, ...photos) : null,
+      m.ctx?.length ? h("div", { class: "msg-ctx" }, ...m.ctx.filter(c => !c.dataUrl).map(c => chipEl(c, null)),
+        m.imagesSent && h("span", { class: "image-sent" }, icon("eye"), " Sent to model")) : null,
       h("div", { class: "msg-text" }, m.display ?? m.content ?? "")),
     h("div", { class: "msg-actions" },
       forkButton(m),
       cpFiles.length ? iconButton("discard", `Restore workspace to before this message (${cpFiles.length} file${cpFiles.length > 1 ? "s" : ""} changed)`, () => void restoreCheckpoint(m)) : null,
-      iconButton("edit", "Edit & resend", () => editUserMessage(m))));
+      edit));
 }
 
 function reviewRestore(plan: RestorePlan, root: string) {
@@ -2263,12 +2222,10 @@ async function restoreCheckpoint(m: UIMsg) {
     owner.summary = owner.summaryCovers = owner.claudeSession = owner.claudeAt = undefined;
     if (state.root === root) {
       for (const f of plan.files) {
-        changes.delete(k(f.path));
         closeDiff("agent:" + k(f.path));
       }
       saveChats(owner, true);
       cpsGen++;
-      renderChanges();
       render();
     }
     toast("Restored " + plan.files.length + " file(s).", "success");
@@ -2328,6 +2285,10 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
   for (const m of msgs) {
     const live = !!running() && m === last;
     if (m.nudge) continue; // internal nudges saved by older versions stay hidden
+    if (m.imageReads?.length) {
+      flush();
+      main.append(receivedImages(m, m.imageReads));
+    }
     if (m.reasoning) group.push({ kind: "think", key: "think:" + msgKey(m), m, active: live && m.thinkMs === undefined });
     if (m.content && m.tool_calls?.length && m.content.length <= 500 && !/^(?:```|~~~)/m.test(m.content)) {
       group.push({ kind: "update", key: "update:" + msgKey(m), text: m.content, active: false });
@@ -2337,6 +2298,7 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
       body.innerHTML = md.parse(m.content) as string;
       if (!live) {
         const owner = chat;
+        if (state.root) renderProjectImages(body, state.root);
         renderArtifacts(body, owner, m, (design, prompt) => {
           if (owner !== chat || !owner.messages.includes(m)) return;
           if (design) {
@@ -2357,7 +2319,10 @@ function assistantTurnEl(msgs: UIMsg[], results: Map<string, UIMsg>, last: UIMsg
       // A call waiting for approval (e.g. a read outside the workspace) gets its own card:
       // folded into a collapsed group, its buttons would be hidden.
       const awaiting = pendingApproval()?.id === t.id;
-      if (awaiting || t.function.name === "propose_plan" || t.function.name === SPAWN_TOOL) {
+      if (result?.imageReads?.length) {
+        flush();
+        main.append(receivedImages(result, result.imageReads));
+      } else if (awaiting || t.function.name === "propose_plan" || t.function.name === SPAWN_TOOL) {
         flush();
         main.append(toolCard(t, result, live, subs));
       } else group.push({ kind: "tool", key: t.id, t, result, active: !result && currentTurn && !!running() });
@@ -2431,7 +2396,7 @@ function processGroup(items: ProcItem[], subs: Record<string, UIMsg[]> | undefin
   const performed = tools.filter(i => !i.result?.content?.startsWith("Skipped because"));
   const commands = performed.filter(i => shellTool.test(i.t.function.name) || i.t.function.name === "job_start");
   const edited = performed.filter(i => EDIT_TOOLS.has(i.t.function.name));
-  const review = edited.find(i => changes.has(toolPathKey(i.t)));
+  const review = edited.find(i => i.result && !/^(Error|Cancelled|Skipped)/.test(i.result.content ?? "") && editTarget(i.t));
   const other = performed.length - commands.length - edited.length - performed.filter(i => i.t.function.name === "todo_write").length;
   const failed = tools.filter(i => {
     if (!i.result) return false;
@@ -2461,7 +2426,7 @@ function processGroup(items: ProcItem[], subs: Record<string, UIMsg[]> | undefin
     h("span", { class: "proc-label" }, label),
     failed.length > 0 && h("span", { class: "proc-warning" }, icon("warning"), timedOut ? "Timed out" : count(failed.length, "issue")));
   box.append(h("div", { class: "proc-summary" }, summary, review && h("button", { class: "btn small", onclick: () => {
-    const change = changes.get(toolPathKey(review.t));
+    const change = editTarget(review.t);
     if (change) void reviewChange(change);
   } }, icon("diff"), " Review")));
   if (timedOut && !isOpen) box.append(h("div", { class: "turn-timeout" }, timedOut.result!.content!.split("\n", 1)[0]));
@@ -2477,13 +2442,14 @@ function processGroup(items: ProcItem[], subs: Record<string, UIMsg[]> | undefin
   return box;
 }
 
-/** The file an edit card points at: its live change, or the pre-turn original from the checkpoints. */
-function editTarget(path: string): Change | null {
-  const abs = resolveInRoot(state.root!, path);
+/** Compare with this turn's original, even if another turn edited the same file. */
+function editTarget(t: ToolCall): Change | null {
+  const path = toolArgs(t)?.path;
+  if (!state.root || typeof path !== "string") return null;
+  const abs = resolveInRoot(state.root, path);
   if (!abs) return null;
-  const live = changes.get(k(abs));
-  if (live) return live;
-  for (const list of Object.values(cps)) {
+  const id = editTurns.get(t);
+  for (const list of id ? [cps[id] ?? []] : Object.values(cps)) {
     const f = list.find((x) => k(x.path) === k(abs));
     if (f) return { path: abs, original: f.original };
   }
@@ -2509,6 +2475,7 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
   const code = (s: string) => h("code", null, s);
   switch (name) {
     case "list_dir": ic = "folder"; label = ["Listed ", code(path || ".")]; break;
+    case "view_image": ic = "file-media"; label = ["Image ", code(path)]; break;
     case "read_file": ic = "file"; label = ["Read ", code(path), a.start_line ? ` (${a.start_line}-${a.end_line ?? ""})` : ""]; break;
     case "search_files": ic = "search"; label = ["Searched ", code(String(a.query ?? "")), result && !failed ? ` · ${out === "No matches." ? 0 : out.includes("\n… Showing the first") ? "200+" : out.split("\n").length} results` : ""]; break;
     case "find_files": ic = "search"; label = ["Found files matching ", code(String(a.pattern ?? ""))]; break;
@@ -2543,7 +2510,7 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
     }
   }
   const isOpen = expanded.has(t.id);
-  const reviewable = EDIT_TOOLS.has(name) && !failed && path && state.root ? editTarget(path) : null;
+  const reviewable = EDIT_TOOLS.has(name) && !failed && path && state.root ? editTarget(t) : null;
   // Category class for the colored left border: what the card did, at a glance.
   const cat = failed ? "error"
     : EDIT_TOOLS.has(name) ? "edits"
@@ -2558,6 +2525,14 @@ function toolCard(t: ToolCall, result: UIMsg | undefined, live: boolean, subs?: 
       h("span", { class: "tool-chevron", title: isOpen ? "Hide details" : "Show details", onclick: (e: MouseEvent) => { e.stopPropagation(); toggle(); } }, icon(isOpen ? "chevron-down" : "chevron-right"))),
   );
   if (awaiting) {
+    if (name === "view_image") {
+      card.append(h("div", { class: "approval" },
+        h("pre", { class: "approval-cmd" }, "Share this image with " + shortName(contexts.get(chat)!.model) + "?\n" + path),
+        h("div", { class: "approval-actions" },
+          h("button", { class: "btn small", onclick: () => pendingApproval()?.resolve(false) }, "Skip"),
+          h("button", { class: "btn small primary", onclick: () => pendingApproval()?.resolve(true) }, "Share image"))));
+      return card;
+    }
     const isMcp = name.startsWith("mcp__");
     const isRead = name === "read_file" || name === "list_dir" || name === "get_problems";
     const isInput = name === "job_write";
@@ -3281,15 +3256,94 @@ function updateCtxMeter() {
   ctxMeterEl.classList.toggle("ctx-full", pct === 100);
 }
 
+function reviseMessage(m: UIMsg, text: string): UIMsg {
+  // File excerpts and selections are appended after the displayed prompt.
+  const context = m.display != null && m.content?.startsWith(m.display) ? m.content.slice(m.display.length) : "";
+  return { ...m, id: crypto.randomUUID(), inherited: false, imagesSent: false, display: text, content: text + context };
+}
+
 function editUserMessage(m: UIMsg) {
-  if (running()) return;
-  const idx = chat.messages.indexOf(m);
-  inputEl.value = m.display ?? m.content ?? "";
-  chips = (m.ctx ?? []).filter((c) => c.kind !== "selection" && !(c.kind === "image" && !c.dataUrl));
-  chat.messages = chat.messages.slice(0, idx);
-  autosize();
-  render();
-  inputEl.focus();
+  const owner = chat, root = state.root;
+  const original = m.display ?? m.content ?? "";
+  const input = h("textarea", { value: original, rows: 5, "aria-label": "Message" });
+  const note = h("div", { class: "muted", role: "status" });
+  const send = h("button", { class: "btn primary", onclick: () => void submit() });
+  const cancel = h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel");
+  const dialog = h("dialog", { class: "dialog message-editor", "aria-label": "Edit message" },
+    h("strong", null, "Edit message"), input, note,
+    h("div", { class: "dialog-actions" }, cancel, send));
+  const action = () => owner.followUps?.includes(m) ? "Update follow-up" : running() ? "Stop & resend" : "Resend";
+  function update() {
+    send.textContent = action();
+    send.disabled = !input.value.trim() || input.value.trim() === original.trim();
+    note.textContent = owner.followUps?.includes(m)
+      ? "Update this follow-up before the agent reads it."
+      : "Resending starts a new reply here. The original thread stays in Chat History. Files keep their current contents.";
+  }
+  async function submit() {
+    if (send.disabled) return;
+    if (!root || owner !== chat || root !== state.root || restoring) {
+      note.textContent = "Return to the original workspace and wait for any restore to finish.";
+      return;
+    }
+    // A follow-up can be picked up while the user types. Never turn Update into Stop silently.
+    if (send.textContent !== action() && send.textContent !== "Stop & resend") {
+      update();
+      note.textContent = "The agent picked up your follow-up. " + note.textContent;
+      return;
+    }
+    const revision = reviseMessage(m, input.value.trim());
+    const pending = owner.followUps?.indexOf(m) ?? -1;
+    if (pending >= 0) {
+      owner.followUps![pending] = revision;
+      saveChats(owner);
+      dialog.close();
+      render();
+      return;
+    }
+    if (running()) {
+      send.disabled = input.disabled = true;
+      note.textContent = "Stopping the current run…";
+      stop();
+      try { await runCompletions.get(owner); }
+      catch {
+        input.disabled = false;
+        note.textContent = "Could not finish stopping. Copy your revision before closing this window.";
+        return;
+      }
+      if (!dialog.open) return;
+      input.disabled = false;
+    }
+    const index = owner.messages.indexOf(m);
+    if (owner !== chat || root !== state.root || running() || restoring || index < 0) {
+      note.textContent = "The conversation changed. Copy your revision and reopen the message.";
+      return;
+    }
+    const prefix = index ? forkTranscript(owner.messages, owner.messages[index - 1]) : [];
+    dialog.close();
+    newChat();
+    chat.messages = [...prefix, revision];
+    chat.title = index ? "Edited · " + owner.title.replace(/^Edited · /, "") : revision.display!.slice(0, 60);
+    if (!owner.queue?.length) {
+      setTabClosed(owner.id, true);
+      restoreDraft(drafts.get(owner));
+      drafts.delete(owner);
+    }
+    void runAgent();
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+  input.oninput = update;
+  input.onkeydown = e => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      void submit();
+    }
+  };
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  update();
+  dialog.showModal();
+  input.setSelectionRange(input.value.length, input.value.length);
 }
 
 function retry(m: UIMsg, model?: string) {
@@ -3380,8 +3434,6 @@ export function newChat() {
   restoreDraft();
   subView = null;
   showCheckpoints();
-  changes.clear();
-  renderChanges();
   // Editor convention: the new tab opens to the RIGHT of the previously active
   // one. Done here (at creation) rather than guessing during render.
   emptyTabs.add(chat.id);
@@ -3531,10 +3583,7 @@ export async function onRootChanged() {
   };
   for (const c of [...chats].reverse()) clean(c);
   repairMessages(chat.messages);
-  changes.clear();
-  renderChanges();
   render();
-  void restoreChanges();
   // A reload can leave queued messages stranded; resume the chain.
   void runQueued(chat);
 }
@@ -3543,6 +3592,10 @@ export async function onRootChanged() {
 window.setInterval(() => {
   for (const ctx of contexts.values()) if (ctx.root === state.root && !ctx.approval) saveChats(ctx.c);
 }, 15000);
+
+function canRequestImage(model: string) {
+  return backend(model) === "codex" || (backend(model) === "gateway" && canSeeImages(model));
+}
 
 function canSeeImages(model: string) {
   return backend(model) === "codex" || isClaudeModel(model) || !!modelInfo(model)?.tags.includes("vision");
@@ -3590,7 +3643,6 @@ export function initAgent(host: HTMLElement) {
   titleEl = h("span", { class: "chat-title" }, "New Chat");
   messagesEl = h("div", { class: "chat-messages" });
   messagesEl.addEventListener("click", onMessagesClick);
-  changesEl = h("div", { class: "changes hidden" });
   chipsEl = h("div", { class: "chips" });
   inputEl = h("textarea", { class: "chat-input", placeholder: "Describe a change…", rows: 2, spellcheck: true });
   inputEl.setAttribute("aria-label", "Chat message");
@@ -3673,7 +3725,6 @@ export function initAgent(host: HTMLElement) {
     roster = h("section", { class: "agents hidden", "aria-label": "Subagents" }),
     childHeader = h("div", { class: "sub-view-head hidden" }),
     messagesEl,
-    changesEl,
     queueEl = h("div", { class: "queue hidden" }),
     thinkingEl = h("div", { class: "thinking turn-progress hidden" }),
     compactEl = h("div", { class: "compact-hint hidden" }),

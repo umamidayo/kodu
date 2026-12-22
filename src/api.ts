@@ -24,7 +24,7 @@ export interface ShellOutput {
 export const fs = {
   readDir: (path: string) => invoke<DirEntry[]>("read_dir", { path }),
   readFile: (path: string) => invoke<string>("read_file", { path }),
-  readBase64: (path: string) => invoke<string>("read_file_base64", { path }),
+  readBase64: (path: string, root?: string) => invoke<string>("read_file_base64", { path, root }),
   stat: (path: string) => invoke<[number, boolean]>("stat_path", { path }).then(([size, isDir]) => ({ size, isDir })),
   writeFile: (path: string, content: string) => invoke<void>("write_file", { path, content }),
   createDir: (path: string) => invoke<void>("create_dir", { path }),

@@ -58,6 +58,7 @@ export function actionLabel(call: ToolCall) {
       return purpose || (executable ? "Running " + executable : "Running a shell command");
     }
     case "read_file": return "Reading " + (target(a.path) || "a file");
+    case "view_image": return "Opening " + (target(a.path) || "an image");
     case "write_file": case "edit_file": return "Editing " + (target(a.path) || "a file");
     case "delete_file": return "Deleting " + (target(a.path) || "a file");
     case "get_problems": return "Checking diagnostics";

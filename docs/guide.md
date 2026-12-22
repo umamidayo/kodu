@@ -2,7 +2,7 @@
 
 [Back to Kodu](../README.md) · [Keyboard shortcuts](#keyboard-shortcuts) · [AI setup](#ai-setup) · [Build from source](development.md)
 
-This guide covers Kodu 0.6.0. Choose **Help → Check for Updates…** to update an older installation.
+This guide covers Kodu 0.9.0. Choose **Help → Check for Updates…** to update an older installation.
 
 ## Edit and preview
 
@@ -15,11 +15,15 @@ This guide covers Kodu 0.6.0. Choose **Help → Check for Updates…** to update
 
 **Ctrl+L** opens chat. Use **Shift+Tab** to cycle between modes.
 
+Drag any blank area of the floating chat header to move it. Drag a tab label to reorder tabs.
+
+Use the pencil beside your message to edit it. **Resend** starts a revised conversation from that point. The original stays in **Chat History**, and files stay as they are. During a run, **Stop & resend** stops the current task first. If the agent has yet to pick up your follow-up, **Update follow-up** changes it in place. Press **Esc** to cancel editing.
+
 | Mode | What it does |
 | --- | --- |
 | Ask | Answers questions about the project in read-only mode. |
 | Plan | Investigates the code and proposes steps. Edit the plan, save it under `.kodu/plans/` or choose **Build** to start implementation. |
-| Agent | Reads and edits files, runs tools and requests command approval. Review the proposed changes before keeping them. |
+| Agent | Reads and edits files, runs tools and requests command approval. File edits apply automatically. |
 
 ### Follow a running task
 
@@ -52,6 +56,8 @@ If a turn is running, the request joins the queue. It leaves any unsent draft an
 ### Give the agent context
 
 - Type `@` in the composer to search for files and folders, drag them in from Explorer, or select code before opening chat. Paste screenshots when using a model with vision support.
+- Click a chat image to enlarge it. **Sent to model** indicates that the provider returned a response to a request with an image. A preview in a reply can also be a local file reference. Kodu does not fetch remote Markdown images.
+- Codex and Gateway models with vision support can request a workspace image. **Share image** sends it for the next step. **Skip** declines. Claude Code uses its own Read tool. Kodu shows inline previews when Claude returns image data. Chat history keeps file names without saving image bytes.
 - Kodu reads project instructions from `AGENTS.md`, `CLAUDE.md`, `.cursorrules` and `.kodu/rules.md`. Check these files when opening an unfamiliar project.
 - Each chat keeps its own history and checkpoints. Regular follow-ups go directly into the conversation. Editor fixes and older queued tasks still have queue controls.
 - Close a tab with **×** or a middle-click. Closing the last tab hides chat. Reopen conversations from **… → Chat History**. The same menu contains **Compact Chat** and **Send Chat to CLI**.
@@ -72,7 +78,7 @@ You can also ask for a downloadable Markdown, text, CSV or JSON report. Markdown
 
 ### Review the result
 
-Use the review bar to inspect each file and accept or reject changes. **Restore** lists the files affected by that message and later turns. Choose **View diff** to inspect a change, save or discard unsaved edits and confirm each conflict. A successful restore removes those turns. If a write fails, previously restored files stay restored and the chat keeps the checkpoints for a retry. Terminal command side effects fall outside checkpoints.
+Open a file edit in the chat to compare the current file with its contents before that turn. **Restore** lists the files affected by that message and later turns. Choose **View diff** to inspect a change, save or discard unsaved edits and confirm each conflict. A successful restore removes those turns. If a write fails, previously restored files stay restored and the chat keeps the checkpoints for a retry. Terminal command side effects fall outside checkpoints.
 
 Expand **Verification** to review commands, exits, recognized test counts, diagnostics and browser or desktop actions. Mark your own manual check separately. Kodu keeps up to 256 recent large tool outputs per workspace locally, with a 96,000-character limit per saved log. Use `/jobs` to check or stop background jobs during the current app session.
 

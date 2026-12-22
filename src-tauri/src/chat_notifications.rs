@@ -82,43 +82,122 @@ fn badge(count: u32, decision: bool) -> Option<Vec<u8>> {
     if count == 0 {
         return None;
     }
-    const DIGITS: [[u8; 5]; 10] = [
-        [2, 6, 2, 2, 7],
-        [7, 1, 7, 4, 7],
-        [7, 1, 7, 1, 7],
-        [5, 5, 7, 1, 1],
-        [7, 4, 7, 1, 7],
-        [7, 4, 7, 5, 7],
-        [7, 1, 2, 2, 2],
-        [7, 5, 7, 5, 7],
-        [7, 5, 7, 1, 7],
-        [0, 2, 7, 2, 0],
-    ];
-    let glyph = if decision {
-        [2, 2, 2, 0, 2]
+    // Windows anchors the 16px overlay to the bottom right. Leave the top and
+    // left transparent so the badge clears the ghost's face at taskbar size.
+    // Centerline strokes in the 32px overlay. Round caps keep the small numbers
+    // distinct after Windows reduces them to taskbar size.
+    let strokes: &[&[(i8, i8)]] = if decision {
+        &[&[(0, -5), (0, 1)], &[(0, 5), (0, 5)]]
     } else {
-        DIGITS[count.min(10) as usize - 1]
+        match count {
+            1 => &[&[(-2, -3), (1, -5), (1, 5)]],
+            2 => &[&[
+                (-3, -3),
+                (-2, -5),
+                (2, -5),
+                (3, -3),
+                (3, -1),
+                (-3, 5),
+                (3, 5),
+            ]],
+            3 => &[&[
+                (-3, -5),
+                (3, -5),
+                (-1, 0),
+                (2, 0),
+                (3, 2),
+                (3, 4),
+                (1, 5),
+                (-3, 5),
+            ]],
+            4 => &[&[(2, 5), (2, -5), (-4, 2), (4, 2)]],
+            5 => &[&[
+                (3, -5),
+                (-3, -5),
+                (-3, 0),
+                (1, 0),
+                (3, 1),
+                (3, 4),
+                (1, 5),
+                (-3, 5),
+            ]],
+            6 => &[&[
+                (2, -5),
+                (-1, -4),
+                (-3, -1),
+                (-3, 3),
+                (-1, 5),
+                (2, 5),
+                (3, 3),
+                (3, 1),
+                (1, 0),
+                (-3, 0),
+            ]],
+            7 => &[&[(-3, -5), (3, -5), (-1, 5)]],
+            8 => &[&[
+                (-2, 0),
+                (-3, -2),
+                (-3, -4),
+                (-1, -5),
+                (1, -5),
+                (3, -4),
+                (3, -2),
+                (2, 0),
+                (-2, 0),
+                (-3, 2),
+                (-3, 4),
+                (-1, 5),
+                (1, 5),
+                (3, 4),
+                (3, 2),
+                (2, 0),
+            ]],
+            9 => &[&[
+                (-2, 5),
+                (1, 4),
+                (3, 1),
+                (3, -3),
+                (1, -5),
+                (-2, -5),
+                (-3, -3),
+                (-3, -1),
+                (-1, 0),
+                (3, 0),
+            ]],
+            _ => &[&[(0, -4), (0, 4)], &[(-4, 0), (4, 0)]],
+        }
+    };
+    let fill = if decision {
+        [192, 77, 16]
+    } else {
+        [224, 41, 86]
     };
     let mut pixels = vec![0; 32 * 32 * 4];
     for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-        let (x, y) = ((i % 32) as i32, (i / 32) as i32);
-        let r2 = (2 * x - 31).pow(2) + (2 * y - 31).pow(2);
-        if r2 > 31 * 31 {
+        let (x, y) = (i % 32, i / 32);
+        let (x, y) = (x as f32 - 20.5, y as f32 - 20.5);
+        let d = x.hypot(y);
+        if d >= 11.5 {
             continue;
         }
-        let mark = (10..22).contains(&x)
-            && (6..26).contains(&y)
-            && glyph[((y - 6) / 4) as usize] & (4 >> ((x - 10) / 4)) != 0;
-        let color = if mark {
-            [255; 4]
-        } else if r2 > 29 * 29 {
-            [52, 17, 34, 255]
-        } else if decision {
-            [187, 54, 5, 255]
-        } else {
-            [213, 32, 63, 255]
-        };
-        pixel.copy_from_slice(&color);
+        let mut ink = 0.0f32;
+        for line in strokes {
+            for edge in line.windows(2) {
+                let (ax, ay) = edge[0];
+                let (dx, dy) = ((edge[1].0 - ax) as f32, (edge[1].1 - ay) as f32);
+                let (u, v) = (x - ax as f32, y - ay as f32);
+                let t = ((u * dx + v * dy) / (dx * dx + dy * dy).max(1.0)).clamp(0.0, 1.0);
+                let distance = (u - t * dx).hypot(v - t * dy);
+                ink = ink.max((2.0 - distance).min(1.0));
+            }
+        }
+        let rim = [29u8, 22, 37];
+        let mix = (9.5 - d).clamp(0.0, 1.0);
+        for c in 0..3 {
+            let base = rim[c] as f32 * (1.0 - mix) + fill[c] as f32 * mix;
+            pixel[c] = (base * (1.0 - ink) + 255.0 * ink).round() as u8;
+        }
+        pixel[3] = (255.0 * (11.5 - d).min(1.0)).round() as u8;
     }
     Some(pixels)
 }
@@ -148,6 +227,13 @@ mod tests {
         assert_eq!(badge(42, false), badge(10, false));
         assert_eq!(badge(1, true), badge(3, true));
         assert_ne!(badge(1, true), badge(1, false));
-        assert_eq!(badge(1, true).unwrap().len(), 32 * 32 * 4);
+        let pixels = badge(1, true).unwrap();
+        assert_eq!(pixels.len(), 32 * 32 * 4);
+        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+            if i % 32 < 8 || i / 32 < 8 {
+                assert_eq!(pixel[3], 0);
+            }
+        }
+        assert!(pixels.chunks_exact(4).any(|p| (1..255).contains(&p[3])));
     }
 }

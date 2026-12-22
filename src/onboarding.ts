@@ -206,7 +206,7 @@ function safety() {
       mode("hubot", "Agent", "Does the work: edits files and runs commands.")),
     h("p", { class: "ob-note" }, icon("keyboard"), " Switch modes with ", kbd("Shift+Tab"), " in the chat box."),
     h("div", { class: "ob-qas" },
-      qa("diff", "Review every change", ["Edited files appear in a review bar. Review changes inline or switch to side-by-side view, then keep or reject each file."]),
+      qa("diff", "Review or undo edits", ["File edits apply automatically. Open an edit to see its diff, or use Restore on your message to undo a turn."]),
       qa("history", "Checkpoints", ["Each message you send gets a ", h("b", null, "Restore"), " button that rolls your files back to before the AI touched them."]),
       qa("terminal", "Commands need your OK", ["Before the AI runs a terminal command (like installing a package), Kodu asks you: Run, Skip, or Always allow."])),
     switchRow("ai.autoApproveCommands", "Let the AI run commands without asking", "Recommended: keep this off while you're learning. You can allow specific commands per project instead."));

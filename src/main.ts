@@ -13,7 +13,7 @@ import { initExplorer, setRoot as setExplorerRoot, reveal } from "./explorer";
 import { initSearch, focusSearch } from "./search";
 import { initGit, refreshGit, gitState, commit, sync, checkoutBranch, generateMessage, focusCommitInput } from "./git";
 import { initTerminal, onPanelShown, newTerminal, killAllTerminals, shellProfiles } from "./terminal";
-import { initAgent, focusChat, newChat, onRootChanged, cancelWorkspaceRuns, flushChatHistory, selectModel, acceptAll, rejectAll, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI, queueProblemFix } from "./agent";
+import { initAgent, focusChat, newChat, onRootChanged, cancelWorkspaceRuns, flushChatHistory, selectModel, isChatFocused, currentChatModel, isSessionAllowAll, setSessionAllowAll, sendChatToCLI, queueProblemFix } from "./agent";
 import { initPreview, openPreview, reloadPreview, closePreview } from "./preview";
 import { openMarkdownPreview, isMarkdown } from "./mdPreview";
 import { shortName } from "./modelPicker";
@@ -348,8 +348,6 @@ C("ai.model", "AI: Browse & Compare Models…", () => selectModel());
 C("ai.autocomplete", "AI: Toggle Autocomplete", toggleAutocomplete);
 C("ai.autocompleteModel", "AI: Set Autocomplete Model…", () => showSettings("ai"));
 C("ai.editModel", "AI: Set Inline Edit / Commit Message Model…", () => showSettings("ai"));
-C("ai.acceptAll", "AI: Accept All Agent Changes", () => acceptAll());
-C("ai.rejectAll", "AI: Reject All Agent Changes", () => rejectAll());
 C("ai.autoApprove", "AI: Toggle Auto-Approve Agent Commands", async () => { await updateSetting("ai.autoApproveCommands", !state.settings["ai.autoApproveCommands"]); toast(`Agent commands ${state.settings["ai.autoApproveCommands"] ? "run without asking" : "require approval"}`); });
 C("ai.allowlist", "AI: Manage Command Allowlist…", async () => {
   if (!state.root) return toast("Open a folder first.", "error");
@@ -525,7 +523,7 @@ window.addEventListener("keydown", (e) => {
     e.stopPropagation();
     return;
   }
-  if (document.querySelector(".overlay")) return; // modal dialogs handle their own keys
+  if (document.querySelector(".overlay, dialog[open]")) return; // modal dialogs handle their own keys
   const id = keyId(e);
   // Let each interactive CLI handle its own key bindings.
   if (inAgentTerm(e.target) && !AGENT_PASSTHROUGH.has(id)) return;

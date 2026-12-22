@@ -46,7 +46,7 @@ export function chatActions(history: () => void, transfer: () => void, compact: 
 
 export function installChatWindow(host: HTMLElement) {
   const header = host.querySelector<HTMLElement>(".chat-header")!;
-  const handle = h("span", { class: "chat-grip", title: "Drag chat" }, icon("gripper"));
+  const tabs = header.querySelector(".chat-tabs");
   const expand = iconButton("screen-full", "Expand chat", () => {
     expanded = !expanded;
     store.set("chat:expanded", expanded);
@@ -65,7 +65,6 @@ export function installChatWindow(host: HTMLElement) {
   });
   minimize.setAttribute("aria-label", "Minimize chat");
   host.append(restore);
-  header.prepend(handle);
   header.insertBefore(minimize, header.lastElementChild);
   header.insertBefore(expand, header.lastElementChild);
   host.classList.add("quiet-chat");
@@ -88,9 +87,11 @@ export function installChatWindow(host: HTMLElement) {
   }
   const resize = h("span", { class: "chat-resize", title: "Resize chat" });
   host.append(resize);
-  for (const grip of [handle, resize]) {
+  for (const grip of [header, resize]) {
     grip.onpointerdown = e => {
-      if (expanded || e.button !== 0) return;
+      if (expanded || host.classList.contains("with-design") || e.button !== 0 || !e.isPrimary) return;
+      // Tab reordering and header controls own their own pointer gestures.
+      if (grip === header && e.target !== header && e.target !== tabs) return;
       e.preventDefault();
       grip.setPointerCapture(e.pointerId);
       const start = host.getBoundingClientRect();
@@ -106,8 +107,10 @@ export function installChatWindow(host: HTMLElement) {
         }
         layout();
       };
-      grip.onlostpointercapture = () => {
+      grip.onlostpointercapture = event => {
+        if (event.pointerId !== e.pointerId || event.target !== grip) return;
         grip.onpointermove = null;
+        grip.onlostpointercapture = null;
         store.set("chat:float", rect);
       };
     };

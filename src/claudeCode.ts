@@ -1,5 +1,5 @@
 // Claude Code backend for the chat: runs the `claude` CLI headless (stream-json) and maps its
-// events onto Kodu's chat messages, so tool cards, the review bar, checkpoints, command approval
+// events onto Kodu's chat messages, so tool cards, checkpoints, command approval
 // and plan cards all work the same as with gateway models.
 //
 // Token optimizations wired in here:
@@ -213,7 +213,7 @@ function ensureHookListener() {
 
 // ---------------- Runs ----------------
 
-export type ClaudeMsg = ChatMessage & { replyModel?: string; reportedModel?: string; tokens?: import("./chatActivity").Tokens; reasoning?: string; cost?: number; error?: string };
+export type ClaudeMsg = ChatMessage & { replyModel?: string; reportedModel?: string; tokens?: import("./chatActivity").Tokens; reasoning?: string; cost?: number; error?: string; imageReads?: string[] };
 
 export interface ClaudeTurn {
   root: string;
@@ -221,6 +221,7 @@ export interface ClaudeTurn {
   model: string;
   /** The transcript to append to (the chat's messages). */
   msgs: ClaudeMsg[];
+  onImages?: (result: ClaudeMsg, images: { path: string; dataUrl: string }[]) => void;
   /** User message text (with Kodu's attached context) and images as data URLs. */
   text: string;
   images?: string[];
@@ -235,14 +236,14 @@ export interface ClaudeTurn {
   approveCommand: (callId: string, command: string) => Promise<boolean>;
   /** Asks the user to approve a non-Kodu MCP tool call. */
   approveTool: (callId: string) => Promise<boolean>;
-  /** Records a file's content before the agent changes it (review bar + checkpoints). */
+  /** Records a file's content before the agent changes it (for checkpoints). */
   track: (absPath: string, original: string | null) => Promise<void>;
   onSession: (id: string) => void;
 }
 
 const APPEND_PROMPT = [
   "Before using tools, briefly tell the user what you plan to do. Give short, concrete progress updates at milestones and before long commands. Skip repetitive narration and private reasoning.",
-  "You are running inside the Kodu IDE on Windows. The user reviews every file edit you make in Kodu's review bar and approves shell commands there.",
+  "You are running inside the Kodu IDE on Windows. File edits apply immediately. Kodu handles command approvals separately.",
   "Be economical with context: read only the parts of files you need, prefer targeted searches, and avoid re-reading files you already have.",
 ].join(" ");
 
@@ -401,10 +402,21 @@ export async function runClaudeTurn(t: ClaudeTurn): Promise<void> {
           if (b?.type !== "tool_result") continue;
           let out = resultText(b.content);
           if (b.is_error) out = out.startsWith("Error") ? out : `Error: ${out}`;
-          t.msgs.push({ role: "tool", tool_call_id: b.tool_use_id, content: out });
-          if (planStop && calls.get(b.tool_use_id)?.name === "ExitPlanMode") {
+          const result: ClaudeMsg = { role: "tool", tool_call_id: b.tool_use_id, content: out };
+          t.msgs.push(result);
+          const entry = calls.get(b.tool_use_id);
+          if (!b.is_error && entry?.name === "Read" && Array.isArray(b.content)) {
+            const path = JSON.parse(entry.call.function.arguments || "{}").path;
+            const images = b.content.filter((part: any) => part?.type === "image" && part.source?.type === "base64"
+              && /^image\/(png|jpe?g|gif|webp)$/.test(part.source.media_type) && typeof part.source.data === "string")
+              .map((part: any) => ({ path: path || "Image", dataUrl: "data:" + part.source.media_type + ";base64," + part.source.data }));
+            if (images.length) {
+              result.imageReads = images.map((image: { path: string }) => image.path);
+              t.onImages?.(result, images);
+            }
+          }
+          if (planStop && entry?.name === "ExitPlanMode") {
             // The plan card is up; end the turn instead of letting the model carry on.
-            const result = t.msgs[t.msgs.length - 1];
             result.content = "Plan shown to the user for review.";
             stopped = true;
             void invoke("claude_cancel", { id });

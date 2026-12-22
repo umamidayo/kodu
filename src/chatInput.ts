@@ -25,7 +25,7 @@ const MAX_IMAGE_SIDE = 1600;
 // ---------------- Creating attachments ----------------
 
 /** Shrinks big images (cheaper for the model) and normalizes to a data URL. */
-async function normalizeImage(dataUrl: string): Promise<string> {
+export async function normalizeImage(dataUrl: string): Promise<string> {
   if (dataUrl.startsWith("data:image/svg")) return dataUrl;
   const img = new Image();
   await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });

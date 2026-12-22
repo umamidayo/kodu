@@ -2,6 +2,22 @@
 
 All notable changes to Kodu. Each `## [x.y.z]` section becomes the GitHub release notes and shows in Kodu under Help → Patch Notes.
 
+## [0.9.0] - 2026-12-21
+
+**File edits now apply automatically.** The Accept/Reject bar is gone. Open an edit to compare the current file with its contents before that turn, or use **Restore** on your message to undo the turn and later edits. Command approval settings are unchanged.
+
+### Chat
+- Use the pencil beside a message to edit it, even while the agent works. **Stop & resend** stops the current run before starting a revised conversation. The original stays in **Chat History**. Resending leaves workspace files as they are.
+- Update a follow-up in place if the agent hasn’t picked it up yet.
+- Drag empty space in the chat header to move the floating window. Drag a tab label to reorder tabs.
+- The activity indicator and timer now align with the composer in both floating and expanded chat.
+- Smaller Windows taskbar badges show rounded unread counts and an orange **!** when a decision is needed.
+
+### Images
+- Click image previews in chat to enlarge them. **Sent to model** appears after a provider responds to a request containing an image.
+- Codex and vision-capable Gateway models can request a project image. Choose **Share image** or **Skip**. Claude Code shows previews when its Read tool returns image data.
+- Replies can show local PNG, JPEG, WebP and GIF files inline. Kodu keeps image bytes out of saved chat history.
+
 ## [0.8.0] - 2026-12-21
 
 **Before updating from an older version**, let active agents finish and copy any important messages. Kodu imports saved conversations on first launch. It can’t recover messages the previous version never saved.

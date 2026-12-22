@@ -90,6 +90,20 @@ mod checkpoint_tests {
     use super::read_checkpoint_file;
 
     #[test]
+    fn project_image_previews_stay_in_the_workspace() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("icons");
+        let read = |name: &str| {
+            super::read_file_base64(
+                root.join(name).to_string_lossy().into_owned(),
+                Some(root.to_string_lossy().into_owned()),
+            )
+        };
+        assert!(read("32x32.png").unwrap().starts_with("iVBOR"));
+        assert!(read("../Cargo.toml").is_err());
+        assert!(read(".").is_err());
+    }
+
+    #[test]
     fn checkpoint_reads_distinguish_missing_files_from_unsafe_or_unreadable_targets() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let read = |name: &str| {
@@ -109,8 +123,20 @@ mod checkpoint_tests {
 
 /// Reads any file as base64 (used for images attached to the AI chat).
 #[tauri::command]
-pub fn read_file_base64(path: String) -> Result<String, String> {
+pub fn read_file_base64(path: String, root: Option<String>) -> Result<String, String> {
     const MAX: u64 = 15 * 1024 * 1024;
+    // Assistant-authored image references must stay inside the project, even
+    // through directory junctions. Explicit user attachments can be external.
+    let path = if let Some(root) = root {
+        let base = Path::new(&root).canonicalize().map_err(|e| e.to_string())?;
+        let target = Path::new(&path).canonicalize().map_err(|e| e.to_string())?;
+        if !target.starts_with(base) || !target.is_file() {
+            return Err("Image must be a workspace file".into());
+        }
+        target
+    } else {
+        path.into()
+    };
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if meta.len() > MAX {
         return Err(format!("File is too large ({} MB)", meta.len() / 1024 / 1024));

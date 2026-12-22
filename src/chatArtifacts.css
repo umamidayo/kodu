@@ -16,7 +16,7 @@
   left: auto !important; top: 42px !important; right: 12px;
   width: clamp(355px, 36vw, 510px) !important; height: calc(100vh - 74px) !important;
 }
-.with-design :is(.chat-resize, .chat-grip, [aria-label="Expand chat"], [aria-label="Restore floating chat"]) { display: none; }
+.with-design :is(.chat-resize, [aria-label="Expand chat"], [aria-label="Restore floating chat"]) { display: none; }
 .design-side {
   position: fixed; inset: 42px calc(clamp(355px, 36vw, 510px) + 22px) 32px 12px;
   z-index: 36; display: flex; border-radius: 14px; box-shadow: var(--shadow);
